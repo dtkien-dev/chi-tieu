@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chi tiêu</title>
+<style>
+  :root { color-scheme: light dark; font: 1.125rem/1.5 system-ui, sans-serif;
+          --line: 1px solid color-mix(in srgb, currentColor 25%, transparent); }
+  body { max-width: 40rem; margin: 6vh auto 3rem; padding: 0 1rem; }
+  form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: .75rem 1rem; }
+  label { display: grid; gap: .25rem; min-width: 0; }
+  input, select, button { font: inherit; padding: .5rem .75rem; box-sizing: border-box; min-width: 0; }
+  input, select { width: 100%; }
+  form button { grid-column: 1 / -1; }
+  output { display: block; min-height: 1.5em; margin-top: 1rem; overflow-wrap: anywhere; }
+  nav { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-top: 1.5rem; }
+  h2 { margin: 0; font-size: 1.25rem; }
+  h3 { margin: 2rem 0 .5rem; font-size: 1.125rem; }
+  #total { margin: .5rem 0; font-size: 2rem; font-weight: 700; overflow-wrap: anywhere; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; align-items: center; gap: 1rem; padding: .5rem 0; border-top: var(--line); }
+  li > :first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  li small { display: block; opacity: .75; }
+  .money { font-variant-numeric: tabular-nums; white-space: nowrap; }
+</style>
+</head>
+<body>
+<h1>Chi tiêu</h1>
+<form>
+  <label>Số tiền (đồng)
+    <input name="amount" required autofocus inputmode="numeric" autocomplete="off" placeholder="45.000">
+  </label>
+  <label>Loại
+    <select name="category">
+      <option>Ăn uống</option>
+      <option>Đi lại</option>
+      <option>Nhà cửa</option>
+      <option>Mua sắm</option>
+      <option>Sức khỏe</option>
+      <option>Giải trí</option>
+      <option>Khác</option>
+    </select>
+  </label>
+  <label>Ngày
+    <input name="date" type="date" required>
+  </label>
+  <label>Ghi chú
+    <input name="note" maxlength="200" autocomplete="off" placeholder="Không bắt buộc">
+  </label>
+  <button>Ghi khoản chi</button>
+</form>
+<output></output>
+
+<nav aria-label="Chọn tháng">
+  <button id="previous" aria-label="Tháng trước">‹</button>
+  <h2></h2>
+  <button id="next" aria-label="Tháng sau">›</button>
+</nav>
+<p id="total"></p>
+<ul id="categories"></ul>
+<h3>Các khoản chi</h3>
+<p id="empty" hidden>Tháng này chưa có khoản chi nào.</p>
+<ul id="expenses"></ul>
+
+<script>
+  const $ = (selector) => document.querySelector(selector);
+  const form = $("form");
+  const fields = form.elements;
+  const output = $("output");
+  const offline = "Không kết nối được máy chủ. Kiểm tra xem nó còn chạy không.";
+  const money = (amount) => amount.toLocaleString("vi-VN") + " đ";
+
+  const now = new Date();
+  const two = (number) => String(number).padStart(2, "0");
+  const today = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+  let month = today.slice(0, 7);
+  fields.date.value = today;
+
+  // Nhận 45000, 45.000 hoặc 45,000. Không đoán 45.5 hay 45k, vì đoán sai là ghi sai tiền.
+  function parseAmount(text) {
+    text = text.trim();
+    return /^(\d+|\d{1,3}([.,\s]\d{3})+)$/.test(text) ? Number(text.replace(/\D/g, "")) : null;
+  }
+
+  function item(title, detail, amount) {
+    const text = document.createElement("span");
+    text.textContent = title;
+    if (detail) {
+      const small = document.createElement("small");
+      small.textContent = detail;
+      text.append(small);
+    }
+    const value = document.createElement("span");
+    value.className = "money";
+    value.textContent = money(amount);
+    const row = document.createElement("li");
+    row.append(text, value);
+    return row;
+  }
+
+  function expenseItem({ id, date, category, amount, note }) {
+    const day = date.split("-").reverse().join("/");
+    const row = item(note || category, note ? `${day} · ${category}` : day, amount);
+    const remove = document.createElement("button");
+    remove.textContent = "Xóa";
+    remove.setAttribute("aria-label", `Xóa ${note || category} ${money(amount)}`);
+    remove.addEventListener("click", async () => {
+      if (!confirm(`Xóa khoản "${note || category}" ${money(amount)}?`)) return;
+      if (await request("/expenses/" + id, { method: "DELETE" })) output.textContent = "Đã xóa.";
+      await show();
+    });
+    row.append(remove);
+    return row;
+  }
+
+  // Trả về null và hiện lỗi nếu không thành công.
+  async function request(url, options) {
+    try {
+      const response = await fetch(url, options);
+      if (response.ok) return response;
+      output.textContent = await response.text();
+    } catch {
+      output.textContent = offline;
+    }
+    return null;
+  }
+
+  async function show() {
+    const wanted = month;
+    const response = await request("/expenses?month=" + wanted);
+    if (!response) return;
+    const data = await response.json();
+    if (wanted !== month) return; // Đã bấm sang tháng khác trong lúc chờ.
+    const [year, number] = month.split("-");
+    $("h2").textContent = `Tháng ${Number(number)}/${year}`;
+    $("#total").textContent = money(data.total);
+    $("#categories").replaceChildren(...data.categories.map((c) => item(c.category, "", c.total)));
+    $("#expenses").replaceChildren(...data.expenses.map(expenseItem));
+    $("#empty").hidden = data.expenses.length > 0;
+  }
+
+  function move(step) {
+    const [year, number] = month.split("-").map(Number);
+    const first = new Date(year, number - 1 + step, 1);
+    month = `${first.getFullYear()}-${two(first.getMonth() + 1)}`;
+    output.textContent = "";
+    show();
+  }
+  $("#previous").addEventListener("click", () => move(-1));
+  $("#next").addEventListener("click", () => move(1));
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const amount = parseAmount(fields.amount.value);
+    if (amount === null) {
+      output.textContent = "Số tiền chỉ gồm chữ số, ví dụ 45000 hoặc 45.000.";
+      fields.amount.focus();
+      return;
+    }
+    const date = fields.date.value;
+    const saved = await request("/expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ amount, category: fields.category.value, date, note: fields.note.value }),
+    });
+    if (!saved) return;
+    output.textContent = `Đã ghi ${money(amount)}.`;
+    fields.amount.value = fields.note.value = "";
+    fields.amount.focus();
+    month = date.slice(0, 7);
+    await show();
+  });
+
+  show();
+</script>
+</body>
+</html>
