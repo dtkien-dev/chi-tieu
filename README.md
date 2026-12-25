@@ -1,31 +1,40 @@
-# Quản lý chi tiêu (CLI)
+# Chi tiêu
 
-**Mục tiêu:** ghi lại khoản chi và xem tổng theo tháng từ dòng lệnh.
+Trang web nhỏ chạy trên máy của bạn: ghi khoản chi hằng ngày, xem tổng theo tháng và theo loại.
 
-**Học được:** struct, enum, `Result`, đọc ghi file, dùng thư viện ngoài.
+Đây là dự án học Rust: web với `axum`, database SQLite, kiểm tra dữ liệu nhập và test HTTP.
 
-**Folder code:** `~/source-code/chi-tieu`
+## Dùng thử
 
-**Thư viện:** `csv`, để ghi chú có dấu phẩy hay xuống dòng vẫn đọc đúng.
+Đã thử với Rust 1.101 trên macOS.
 
-## Cách dùng
-
-```text
-chi-tieu them 2026-12-25 an-uong 45000 "bún bò"
-chi-tieu thang 2026-12
+```sh
+cargo run
 ```
 
-## Các bước
+Mở http://127.0.0.1:3001 trên trình duyệt. Nhấn Ctrl+C trong Terminal để dừng.
 
-1. Tạo kiểu `KhoanChi`: ngày, nhóm, số tiền (`u64`, đơn vị đồng), ghi chú.
-2. Lệnh `them`: kiểm tra ngày và số tiền, rồi ghi thêm một dòng vào file CSV.
-3. Lệnh `thang`: đọc file, lọc theo tháng, cộng theo nhóm và in tổng.
-4. Dòng CSV hỏng thì báo số dòng và dừng, không âm thầm bỏ qua.
+Dữ liệu nằm trong file `chi-tieu.db` ở folder đang chạy lệnh. Muốn sao lưu thì dừng server rồi chép file này.
 
-## Kiểm tra
+## Quy tắc
 
-- Ngày sai (`2026-02-30`) và số tiền 0 bị từ chối, file không đổi.
-- Ghi chú có dấu phẩy đọc lại vẫn đúng.
-- Tổng theo nhóm cộng lại bằng tổng tháng.
+- Tiền là số nguyên, đơn vị đồng, từ 1 đồng đến 100 tỷ đồng mỗi khoản.
+- Ô số tiền nhận `45000`, `45.000` hoặc `45,000`. Không nhận `45k` hay `45.5`, để không ghi nhầm số tiền.
+- Ngày không có thật như 30/2 bị từ chối.
+- Nhập nhầm thì xóa khoản đó rồi ghi lại. Xóa rồi không khôi phục được.
 
-**Chưa làm:** biểu đồ, ngân sách, đồng bộ điện thoại.
+## API
+
+| Yêu cầu | Kết quả |
+|---|---|
+| `GET /expenses?month=2026-12` | `200` và `{"total", "categories", "expenses"}` |
+| `POST /expenses` với `{"date", "category", "amount", "note"}` | `201`, hoặc `400` nếu dữ liệu sai |
+| `DELETE /expenses/{id}` | `204`, hoặc `404` nếu không có |
+
+## Giới hạn
+
+Server chỉ nhận kết nối từ chính máy này và chưa có đăng nhập. File dữ liệu không được mã hóa. Chưa có biểu đồ, ngân sách hay đồng bộ điện thoại.
+
+## Test
+
+`cargo test`
