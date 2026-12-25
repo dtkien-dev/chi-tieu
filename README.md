@@ -1,6 +1,6 @@
 # Chi tiêu
 
-Trang web nhỏ chạy trên máy của bạn: ghi khoản chi hằng ngày, xem tổng theo tháng và theo loại.
+Trang web nhỏ chạy trên máy của bạn: ghi khoản chi hằng ngày, xem tổng theo tháng và theo loại, đặt mức chi tối đa và tải file Excel.
 
 Đây là dự án học Rust: web với `axum`, database SQLite, kiểm tra dữ liệu nhập và test HTTP.
 
@@ -21,19 +21,23 @@ Dữ liệu nằm trong file `chi-tieu.db` ở folder đang chạy lệnh. Muố
 - Tiền là số nguyên, đơn vị đồng, từ 1 đồng đến 100 tỷ đồng mỗi khoản.
 - Ô số tiền nhận `45000`, `45.000` hoặc `45,000`. Không nhận `45k` hay `45.5`, để không ghi nhầm số tiền.
 - Ngày không có thật như 30/2 bị từ chối.
-- Nhập nhầm thì xóa khoản đó rồi ghi lại. Xóa rồi không khôi phục được.
+- Nhập nhầm thì bấm Sửa. Xóa rồi không khôi phục được.
+- Mức chi tối đa dùng chung cho mọi tháng. Vượt mức thì trang báo, nhưng vẫn cho ghi tiếp.
 
 ## API
 
 | Yêu cầu | Kết quả |
 |---|---|
-| `GET /expenses?month=2026-12` | `200` và `{"total", "categories", "expenses"}` |
+| `GET /expenses?month=2026-12` | `200` và `{"total", "limit", "categories", "expenses"}` |
 | `POST /expenses` với `{"date", "category", "amount", "note"}` | `201`, hoặc `400` nếu dữ liệu sai |
+| `PUT /expenses/{id}`, nội dung như `POST` | `204`, `400` nếu dữ liệu sai, `404` nếu không có |
 | `DELETE /expenses/{id}` | `204`, hoặc `404` nếu không có |
+| `PUT /limit` với `{"amount"}` | `204`. `null` để bỏ mức |
+| `GET /export?month=2026-12` | File `.xlsx` của tháng đó |
 
 ## Giới hạn
 
-Server chỉ nhận kết nối từ chính máy này và chưa có đăng nhập. File dữ liệu không được mã hóa. Chưa có biểu đồ, ngân sách hay đồng bộ điện thoại.
+Server chỉ nhận kết nối từ chính máy này và chưa có đăng nhập. File dữ liệu không được mã hóa. Chưa có biểu đồ hay đồng bộ điện thoại.
 
 ## Test
 

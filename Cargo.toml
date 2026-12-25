@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8.9"
+rust_xlsxwriter = "0.107.0"
 serde = { version = "1.0.230", features = ["derive"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net"] }
