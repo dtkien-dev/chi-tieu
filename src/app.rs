@@ -1,10 +1,12 @@
+use std::fmt::Display;
 use std::path::Path as FilePath;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::Html;
-use axum::routing::{delete, get};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse};
+use axum::routing::{get, put};
 use axum::{Json, Router};
+use rust_xlsxwriter::{ExcelDateTime, Format, Workbook, XlsxError};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -55,10 +57,18 @@ struct CategoryTotal {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Month {
     total: i64,
+    /// Mức chi tối đa, dùng chung cho mọi tháng.
+    limit: Option<i64>,
     /// Loại chi nhiều nhất trước.
     categories: Vec<CategoryTotal>,
     /// Ngày gần nhất trước.
     expenses: Vec<Expense>,
+}
+
+#[derive(Deserialize)]
+struct NewLimit {
+    /// `null` để bỏ mức.
+    amount: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +93,15 @@ pub async fn open(path: impl AsRef<FilePath>) -> Result<SqlitePool, sqlx::Error>
     )
     .execute(&db)
     .await?;
+    // Chỉ có tối đa một dòng.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS spending_limit (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            amount INTEGER NOT NULL
+        )",
+    )
+    .execute(&db)
+    .await?;
     Ok(db)
 }
 
@@ -90,66 +109,104 @@ pub fn router(db: SqlitePool) -> Router {
     Router::new()
         .route("/", get(Html(PAGE)))
         .route("/expenses", get(month).post(create))
-        .route("/expenses/{id}", delete(remove))
+        .route("/expenses/{id}", put(update).delete(remove))
+        .route("/limit", put(set_limit))
+        .route("/export", get(export))
         .with_state(db)
+}
+
+/// Kiểm tra khoản chi và bỏ khoảng trắng thừa ở ghi chú.
+async fn check(db: &SqlitePool, mut expense: NewExpense) -> Result<NewExpense, Failure> {
+    let bad = |message| Err((StatusCode::BAD_REQUEST, message));
+    check_amount(expense.amount)?;
+    if !CATEGORIES.contains(&expense.category.as_str()) {
+        return bad("Không có loại chi này");
+    }
+    expense.note = expense.note.trim().to_string();
+    if expense.note.chars().count() > MAX_NOTE_LENGTH {
+        return bad("Ghi chú dài tối đa 200 ký tự");
+    }
+    // SQLite đổi ngày không có thật thành ngày khác (30/2 thành 2/3), nên ngày đúng là ngày giữ nguyên.
+    let real_date: bool = sqlx::query_scalar("SELECT date(?1) IS ?1")
+        .bind(&expense.date)
+        .fetch_one(db)
+        .await
+        .map_err(server_error)?;
+    if !real_date {
+        return bad("Ngày không hợp lệ");
+    }
+    Ok(expense)
+}
+
+fn check_amount(amount: i64) -> Result<(), Failure> {
+    if (1..=MAX_AMOUNT).contains(&amount) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::BAD_REQUEST,
+        "Số tiền phải từ 1 đồng đến 100 tỷ đồng",
+    ))
 }
 
 async fn create(
     State(db): State<SqlitePool>,
     Json(new): Json<NewExpense>,
 ) -> Result<StatusCode, Failure> {
-    let bad = |message| Err((StatusCode::BAD_REQUEST, message));
-    if !(1..=MAX_AMOUNT).contains(&new.amount) {
-        return bad("Số tiền phải từ 1 đồng đến 100 tỷ đồng");
-    }
-    if !CATEGORIES.contains(&new.category.as_str()) {
-        return bad("Không có loại chi này");
-    }
-    let note = new.note.trim();
-    if note.chars().count() > MAX_NOTE_LENGTH {
-        return bad("Ghi chú dài tối đa 200 ký tự");
-    }
-    // SQLite đổi ngày không có thật thành ngày khác (30/2 thành 2/3), nên chỉ lưu khi ngày giữ nguyên.
-    let saved = sqlx::query(
-        "INSERT INTO expenses (date, category, amount, note)
-         SELECT ?1, ?2, ?3, ?4 WHERE date(?1) = ?1",
+    let new = check(&db, new).await?;
+    sqlx::query("INSERT INTO expenses (date, category, amount, note) VALUES (?, ?, ?, ?)")
+        .bind(new.date)
+        .bind(new.category)
+        .bind(new.amount)
+        .bind(new.note)
+        .execute(&db)
+        .await
+        .map_err(server_error)?;
+    Ok(StatusCode::CREATED)
+}
+
+async fn update(
+    State(db): State<SqlitePool>,
+    Path(id): Path<i64>,
+    Json(new): Json<NewExpense>,
+) -> Result<StatusCode, Failure> {
+    let new = check(&db, new).await?;
+    let updated = sqlx::query(
+        "UPDATE expenses SET date = ?, category = ?, amount = ?, note = ? WHERE id = ?",
     )
-    .bind(&new.date)
-    .bind(&new.category)
+    .bind(new.date)
+    .bind(new.category)
     .bind(new.amount)
-    .bind(note)
+    .bind(new.note)
+    .bind(id)
     .execute(&db)
     .await
-    .map_err(database_error)?;
-    if saved.rows_affected() == 0 {
-        return bad("Ngày không hợp lệ");
-    }
-    Ok(StatusCode::CREATED)
+    .map_err(server_error)?;
+    changed_one(updated.rows_affected())
+}
+
+async fn set_limit(
+    State(db): State<SqlitePool>,
+    Json(NewLimit { amount }): Json<NewLimit>,
+) -> Result<StatusCode, Failure> {
+    let query = if let Some(amount) = amount {
+        check_amount(amount)?;
+        sqlx::query("INSERT OR REPLACE INTO spending_limit (id, amount) VALUES (1, ?)").bind(amount)
+    } else {
+        sqlx::query("DELETE FROM spending_limit")
+    };
+    query.execute(&db).await.map_err(server_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn month(
     State(db): State<SqlitePool>,
     Query(MonthQuery { month }): Query<MonthQuery>,
 ) -> Result<Json<Month>, Failure> {
-    let rows: Vec<(i64, String, String, i64, String)> = sqlx::query_as(
-        "SELECT id, date, category, amount, note FROM expenses
-         WHERE substr(date, 1, 7) = ? ORDER BY date DESC, id DESC",
-    )
-    .bind(month)
-    .fetch_all(&db)
-    .await
-    .map_err(database_error)?;
-
-    let expenses: Vec<Expense> = rows
-        .into_iter()
-        .map(|(id, date, category, amount, note)| Expense {
-            id,
-            date,
-            category,
-            amount,
-            note,
-        })
-        .collect();
+    let expenses = load(&db, &month).await.map_err(server_error)?;
+    let limit = sqlx::query_scalar("SELECT amount FROM spending_limit")
+        .fetch_optional(&db)
+        .await
+        .map_err(server_error)?;
     let mut categories: Vec<CategoryTotal> = CATEGORIES
         .iter()
         .map(|&category| CategoryTotal {
@@ -165,9 +222,73 @@ async fn month(
     categories.sort_by_key(|category| -category.total);
     Ok(Json(Month {
         total: expenses.iter().map(|expense| expense.amount).sum(),
+        limit,
         categories,
         expenses,
     }))
+}
+
+/// Ngày gần nhất trước.
+async fn load(db: &SqlitePool, month: &str) -> Result<Vec<Expense>, sqlx::Error> {
+    let rows: Vec<(i64, String, String, i64, String)> = sqlx::query_as(
+        "SELECT id, date, category, amount, note FROM expenses
+         WHERE substr(date, 1, 7) = ? ORDER BY date DESC, id DESC",
+    )
+    .bind(month)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, date, category, amount, note)| Expense {
+            id,
+            date,
+            category,
+            amount,
+            note,
+        })
+        .collect())
+}
+
+async fn export(
+    State(db): State<SqlitePool>,
+    Query(MonthQuery { month }): Query<MonthQuery>,
+) -> Result<impl IntoResponse, Failure> {
+    let expenses = load(&db, &month).await.map_err(server_error)?;
+    let file = workbook(&expenses).map_err(server_error)?;
+    let kind = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    Ok(([(header::CONTENT_TYPE, kind)], file))
+}
+
+fn workbook(expenses: &[Expense]) -> Result<Vec<u8>, XlsxError> {
+    let bold = Format::new().set_bold();
+    let day = Format::new().set_num_format("dd/mm/yyyy");
+    let money = Format::new().set_num_format("#,##0");
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet();
+    for (column, (title, width)) in [
+        ("Ngày", 12),
+        ("Loại", 14),
+        ("Số tiền (đồng)", 16),
+        ("Ghi chú", 40),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sheet.write_with_format(0, column as u16, title, &bold)?;
+        sheet.set_column_width(column as u16, width)?;
+    }
+    for (row, expense) in (1..).zip(expenses) {
+        // Excel không có ngày trước năm 1900: ghi dạng chữ thay vì làm hỏng cả file.
+        match ExcelDateTime::parse_from_str(&expense.date) {
+            Ok(date) => sheet.write_with_format(row, 0, &date, &day)?,
+            Err(_) => sheet.write_string(row, 0, &expense.date)?,
+        };
+        sheet.write_string(row, 1, &expense.category)?;
+        sheet.write_with_format(row, 2, expense.amount as f64, &money)?;
+        // write_string: ghi chú bắt đầu bằng "=" vẫn là chữ, không thành công thức.
+        sheet.write_string(row, 3, &expense.note)?;
+    }
+    workbook.save_to_buffer()
 }
 
 async fn remove(State(db): State<SqlitePool>, Path(id): Path<i64>) -> Result<StatusCode, Failure> {
@@ -175,15 +296,19 @@ async fn remove(State(db): State<SqlitePool>, Path(id): Path<i64>) -> Result<Sta
         .bind(id)
         .execute(&db)
         .await
-        .map_err(database_error)?;
-    if removed.rows_affected() == 0 {
+        .map_err(server_error)?;
+    changed_one(removed.rows_affected())
+}
+
+fn changed_one(rows: u64) -> Result<StatusCode, Failure> {
+    if rows == 0 {
         return Err((StatusCode::NOT_FOUND, "Không có khoản chi này"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn database_error(error: sqlx::Error) -> Failure {
-    eprintln!("lỗi database: {error}");
+fn server_error(error: impl Display) -> Failure {
+    eprintln!("lỗi: {error}");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         "Máy chủ gặp lỗi, hãy thử lại",
@@ -222,6 +347,22 @@ mod tests {
         router(db.clone()).oneshot(request).await.unwrap()
     }
 
+    async fn send_json(db: &SqlitePool, method: &str, path: &str, body: String) -> StatusCode {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        send(db, request).await.status()
+    }
+
+    fn json(date: &str, category: &str, amount: i64, note: &str) -> String {
+        format!(
+            r#"{{"date": {date:?}, "category": {category:?}, "amount": {amount}, "note": {note:?}}}"#
+        )
+    }
+
     async fn add(
         db: &SqlitePool,
         date: &str,
@@ -229,14 +370,7 @@ mod tests {
         amount: i64,
         note: &str,
     ) -> StatusCode {
-        let body = format!(
-            r#"{{"date": {date:?}, "category": {category:?}, "amount": {amount}, "note": {note:?}}}"#
-        );
-        let request = Request::post("/expenses")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        send(db, request).await.status()
+        send_json(db, "POST", "/expenses", json(date, category, amount, note)).await
     }
 
     async fn read(db: &SqlitePool, month: &str) -> Month {
@@ -327,6 +461,69 @@ mod tests {
         assert_eq!(delete(&db, id).await, StatusCode::NOT_FOUND);
         let month = read(&db, "2028-02").await;
         assert_eq!((month.total, month.expenses.len()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn editing_changes_one_expense_and_rejects_bad_values() {
+        let file = TempDb::new("edit");
+        let db = file.open().await;
+        add(&db, "2026-12-01", "Khác", 1, "giữ").await;
+        add(&db, "2026-12-02", "Khác", 45, "sai").await;
+        let path = format!("/expenses/{}", read(&db, "2026-12").await.expenses[0].id);
+
+        for bad in [
+            json("2026-02-30", "Khác", 1, ""),
+            json("2026-12-02", "Linh tinh", 1, ""),
+            json("2026-12-02", "Khác", 0, ""),
+        ] {
+            let status = send_json(&db, "PUT", &path, bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(read(&db, "2026-12").await.total, 46);
+
+        let good = json("2026-11-30", "Ăn uống", 45_000, "đúng");
+        let status = send_json(&db, "PUT", &path, good.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(read(&db, "2026-12").await.total, 1);
+        let moved = &read(&db, "2026-11").await.expenses[0];
+        assert_eq!((moved.amount, moved.note.as_str()), (45_000, "đúng"));
+
+        let status = send_json(&db, "PUT", "/expenses/999", good).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_limit_can_be_set_replaced_and_removed() {
+        let file = TempDb::new("limit");
+        let db = file.open().await;
+        assert_eq!(read(&db, "2026-12").await.limit, None);
+        for (body, status, limit) in [
+            ("5000000", StatusCode::NO_CONTENT, Some(5_000_000)),
+            ("3000000", StatusCode::NO_CONTENT, Some(3_000_000)),
+            ("0", StatusCode::BAD_REQUEST, Some(3_000_000)),
+            ("null", StatusCode::NO_CONTENT, None),
+        ] {
+            let body = format!(r#"{{"amount": {body}}}"#);
+            assert_eq!(send_json(&db, "PUT", "/limit", body).await, status);
+            assert_eq!(read(&db, "2026-12").await.limit, limit);
+        }
+    }
+
+    #[tokio::test]
+    async fn any_saved_expense_can_be_exported() {
+        let file = TempDb::new("export");
+        let db = file.open().await;
+        // Ngày trước 1900 và ghi chú giống công thức là hai trường hợp Excel xử lý khác.
+        for (date, note) in [("1899-12-31", "cũ"), ("1899-12-30", "=1+1")] {
+            add(&db, date, "Khác", MAX_AMOUNT, note).await;
+        }
+        let request = Request::get("/export?month=1899-12")
+            .body(Body::empty())
+            .unwrap();
+        let response = send(&db, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        assert!(body.starts_with(b"PK"));
     }
 
     #[test]
