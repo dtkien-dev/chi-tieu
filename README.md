@@ -1,6 +1,6 @@
 # Chi tiêu
 
-Trang web nhỏ chạy trên máy của bạn: ghi khoản chi hằng ngày, xem tổng theo tháng và theo loại, đặt mức chi tối đa và tải file Excel.
+Trang web nhỏ chạy trên máy của bạn: ghi khoản chi hằng ngày, xem tổng theo tháng và theo loại, so với tháng trước, đặt mức chi tối đa và tải file Excel.
 
 Đây là dự án học Rust: web với `axum`, database SQLite, kiểm tra dữ liệu nhập và test HTTP.
 
@@ -28,7 +28,7 @@ Dữ liệu nằm trong file `chi-tieu.db` ở folder dự án, dù chạy lện
 
 | Yêu cầu | Kết quả |
 |---|---|
-| `GET /expenses?month=2026-12` | `200` và `{"total", "limit", "categories", "expenses"}` |
+| `GET /expenses?month=2026-12` | `200` và `{"total", "previous", "limit", "categories", "expenses"}`, `previous` là tổng tháng trước |
 | `POST /expenses` với `{"date", "category", "amount", "note"}` | `201`, hoặc `400` nếu dữ liệu sai |
 | `PUT /expenses/{id}`, nội dung như `POST` | `204`, `400` nếu dữ liệu sai, `404` nếu không có |
 | `DELETE /expenses/{id}` | `204`, hoặc `404` nếu không có |
