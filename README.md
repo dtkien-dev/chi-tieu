@@ -14,7 +14,40 @@ cargo run
 
 Mở http://127.0.0.1:3001 trên trình duyệt. Nhấn Ctrl+C trong Terminal để dừng.
 
-Dữ liệu nằm trong file `chi-tieu.db` ở folder dự án, dù chạy lệnh từ đâu. Muốn sao lưu thì dừng server rồi chép file này.
+Dữ liệu nằm trong file `chi-tieu.db` ở folder dự án, dù chạy lệnh từ đâu.
+
+## Tự chạy khi mở máy
+
+Chỉ dùng được trên macOS, không cần mật khẩu quản trị. Mở Terminal ở folder dự án rồi chạy:
+
+| Muốn | Lệnh |
+|---|---|
+| Bật | `cargo run -- bat` |
+| Tắt | `cargo run -- tat` |
+| Cập nhật sau khi code đổi | `git pull` rồi `cargo run -- bat` |
+
+- Bật xong thì trang tự chạy mỗi khi bạn đăng nhập vào máy, không cần mở Terminal. Trang bị dừng do lỗi thì tự chạy lại.
+- Chạy lại lệnh bật hay tắt nhiều lần cũng không sao. Tắt không đụng tới dữ liệu và bản sao lưu.
+- Trang đang chạy trong Terminal thì nhấn Ctrl+C ở đó, trong vòng một phút bản tự chạy sẽ thay thế.
+- Bản tự chạy là một bản chép riêng, nên sửa code chưa ảnh hưởng tới nó cho tới khi cập nhật.
+- Chuyển folder dự án sang chỗ khác thì chạy lại lệnh bật. Đừng đặt dự án trong Desktop, Documents hay Downloads, vì macOS có thể chặn chương trình tự chạy đọc các folder này.
+- Khi có trục trặc, xem `~/Library/Application Support/chi-tieu/log.txt`.
+
+## Sao lưu và khôi phục
+
+Trang tự sao lưu khi khởi động và trong vòng một phút sau mỗi thay đổi. Dòng nhỏ dưới tiêu đề trang cho biết lần gần nhất, và báo ⚠️ nếu không sao lưu được.
+
+Muốn lấy lại dữ liệu cũ, mở Terminal ở folder dự án, chạy lệnh sau rồi nhập số của bản muốn lấy:
+
+```sh
+cargo run -- khoi-phuc
+```
+
+- Không cần tắt trang, chỉ cần tải lại trang sau khi xong.
+- Khôi phục thay toàn bộ dữ liệu, nhưng dữ liệu đang có được sao lưu trước. Chọn nhầm thì chạy lại lệnh và chọn bản ghi "dữ liệu ngay trước lần khôi phục".
+- Bản sao nằm trong `~/Library/Application Support/chi-tieu/sao-luu`, ngoài folder dự án, chỉ tài khoản của bạn đọc được và không được gửi đi đâu.
+- Giữ bản sao của 30 ngày có thay đổi gần nhất. Bản có nhiều mục nhất luôn được giữ. Dữ liệu trống thì không sao lưu, để không đẩy mất bản tốt.
+- Bản sao nằm cùng ổ đĩa với dữ liệu, nên hỏng ổ hoặc mất máy thì mất cả hai. Muốn chắc hơn, thỉnh thoảng chép folder này ra USB.
 
 ## Quy tắc
 
@@ -41,6 +74,7 @@ Dữ liệu nằm trong file `chi-tieu.db` ở folder dự án, dù chạy lện
 | `POST /scan`, nội dung là file ảnh | `200` và `{"amount", "date", "category", "note", "amounts", "refused"}`, mục không chắc là `null`. `400` nếu không đọc được, `413` nếu quá 20 MB |
 | `PUT /limit` với `{"amount"}` | `204`. `null` để bỏ mức |
 | `GET /export?month=2026-12` | File `.xlsx` của tháng đó |
+| `GET /backup` | `200` và một dòng chữ về lần sao lưu gần nhất |
 | `GET /recurring` | `200` và danh sách `{"id", "day", "category", "amount", "note", "next"}`, `next` là ngày ghi tiếp theo |
 | `POST /recurring` với `{"day", "category", "amount", "note"}` | `201`, hoặc `400` nếu dữ liệu sai |
 | `PUT /recurring/{id}`, nội dung như `POST` | `204`, `400` nếu dữ liệu sai, `404` nếu không có |
