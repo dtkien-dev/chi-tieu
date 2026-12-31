@@ -95,12 +95,22 @@
   const offline = "Không kết nối được máy chủ. Kiểm tra xem nó còn chạy không.";
   const money = (amount) => amount.toLocaleString("vi-VN") + "\u00a0đ";
 
-  const now = new Date();
   const two = (number) => String(number).padStart(2, "0");
-  const today = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+  function currentDate() {
+    const now = new Date();
+    return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+  }
+  let today = currentDate();
   let month = today.slice(0, 7);
   let editing = null; // id của khoản đang sửa
   fields.date.value = today;
+
+  // Trang mở qua đêm: chuyển ô ngày sang hôm nay, trừ khi đang sửa hoặc đã chọn ngày khác.
+  setInterval(() => {
+    const old = today;
+    today = currentDate();
+    if (today !== old && editing === null && fields.date.value === old) fields.date.value = today;
+  }, 1000);
 
   // Nhận 45000, 45.000 hoặc 45,000. Không đoán 45.5 hay 45k, vì đoán sai là ghi sai tiền.
   function parseAmount(text) {
@@ -112,6 +122,8 @@
 
   // Chuyển ô nhập giữa ghi mới (null) và sửa một khoản.
   function edit(expense) {
+    // Sửa xong thì không giữ ngày của khoản cũ cho khoản mới.
+    if (!expense && editing !== null) fields.date.value = today;
     editing = expense?.id ?? null;
     fields.amount.value = expense ? expense.amount.toLocaleString("vi-VN") : "";
     fields.note.value = expense?.note ?? "";
@@ -125,7 +137,6 @@
   }
   $("#cancel").addEventListener("click", () => {
     edit(null);
-    fields.date.value = today;
     output.textContent = "";
   });
 
@@ -154,11 +165,13 @@
     remove.setAttribute("aria-label", `Xóa ${note || category} ${money(amount)}`);
     remove.addEventListener("click", async () => {
       if (!confirm(`Xóa khoản "${note || category}" ${money(amount)}?`)) return;
-      if (await request("/expenses/" + id, { method: "DELETE" })) {
+      const removed = await request("/expenses/" + id, { method: "DELETE" });
+      if (removed) {
         output.textContent = "Đã xóa.";
         if (editing === id) edit(null);
       }
       await show();
+      if (removed) offerUndo(expense);
     });
     const change = document.createElement("button");
     change.textContent = "Sửa";
@@ -172,6 +185,24 @@
     actions.append(change, remove);
     row.append(actions);
     return row;
+  }
+
+  // Nút nằm trong output nên mất khi có thông báo khác.
+  function offerUndo({ date, category, amount, note }) {
+    const undo = document.createElement("button");
+    undo.textContent = "Hoàn tác";
+    undo.addEventListener("click", async () => {
+      undo.disabled = true; // Bấm hai lần sẽ ghi hai khoản.
+      if (await send("/expenses", "POST", { date, category, amount, note })) {
+        output.textContent = `Đã khôi phục ${money(amount)}.`;
+        await show();
+      } else {
+        undo.disabled = false;
+        output.append(" ", undo);
+      }
+    });
+    output.append(" ", undo);
+    output.scrollIntoView({ block: "center" });
   }
 
   // Trả về null và hiện lỗi nếu không thành công.
