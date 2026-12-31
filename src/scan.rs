@@ -8,6 +8,13 @@ use crate::app::{MAX_AMOUNT, MAX_NOTE_LENGTH, plain};
 /// Một hàng chữ trong ảnh, chia thành các ô từ trái sang phải.
 pub type Row = Vec<String>;
 
+/// Chữ trong một ảnh.
+pub struct Page {
+    rows: Vec<Row>,
+    /// `false`: ảnh nghiêng hoặc méo nên không chắc số tiền nào thuộc nhãn nào.
+    aligned: bool,
+}
+
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Scan {
     amount: Option<i64>,
@@ -27,25 +34,83 @@ struct Found {
     label: String,
 }
 
-/// Một mẩu chữ và vị trí trong ảnh. Tọa độ từ 0 đến 1, gốc ở góc dưới bên trái.
+/// Một mẩu chữ và vị trí trong ảnh, tính theo điểm ảnh từ góc trên bên trái.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone)]
 struct Piece {
     text: String,
     left: f64,
+    right: f64,
+    /// Tâm theo chiều dọc.
     middle: f64,
-    width: f64,
     height: f64,
-    /// Độ nghiêng của dòng chữ.
+    /// Độ nghiêng đo trên điểm ảnh, dương là dốc xuống về bên phải.
     slope: f64,
 }
 
+/// Ảnh xám, mỗi điểm một byte.
+struct Gray {
+    width: usize,
+    pixels: Vec<u8>,
+}
+
 #[cfg(not(target_os = "macos"))]
-pub fn read_image(_: &[u8]) -> Result<Vec<Row>, &'static str> {
+pub fn read_image(_: &[u8]) -> Result<Page, &'static str> {
     Err("Đọc ảnh chỉ dùng được trên macOS")
 }
 
 #[cfg(target_os = "macos")]
-pub fn read_image(image: &[u8]) -> Result<Vec<Row>, &'static str> {
+const UNREADABLE: &str = "Không đọc được ảnh này. Hãy dùng ảnh JPG, PNG hoặc HEIC.";
+
+/// Thu nhỏ ảnh thành ảnh xám, đã xoay theo cờ của máy ảnh như Vision.
+#[cfg(target_os = "macos")]
+fn gray(image: &[u8]) -> Option<Gray> {
+    use objc2_core_foundation::{
+        CFBoolean, CFData, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect, CGSize,
+    };
+    use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage};
+    use objc2_image_io::{
+        CGImageSource, kCGImageSourceCreateThumbnailFromImageAlways,
+        kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
+    };
+
+    // SAFETY: các tùy chọn đúng kiểu ImageIO cần, và `pixels` sống lâu hơn `context`.
+    unsafe {
+        let source = CGImageSource::with_data(&CFData::from_bytes(image), None)?;
+        let yes: &CFType = CFBoolean::new(true).as_ref();
+        let size = CFNumber::new_i32(1200);
+        let options = CFDictionary::<CFString, CFType>::from_slices(
+            &[
+                kCGImageSourceCreateThumbnailFromImageAlways,
+                kCGImageSourceCreateThumbnailWithTransform,
+                kCGImageSourceThumbnailMaxPixelSize,
+            ],
+            &[yes, yes, size.as_ref()],
+        );
+        let image = source.thumbnail_at_index(0, Some(options.as_opaque()))?;
+        let (width, height) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+        let mut pixels = vec![0; width * height];
+        let context = CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            width,
+            height,
+            8,
+            width,
+            CGColorSpace::new_device_gray().as_deref(),
+            0,
+        )?;
+        let area = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width as f64, height as f64),
+        );
+        CGContext::draw_image(Some(&context), area, Some(&image));
+        drop(context);
+        Some(Gray { width, pixels })
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_image(image: &[u8]) -> Result<Page, &'static str> {
     use objc2::AnyThread;
     use objc2::rc::autoreleasepool;
     use objc2_foundation::{NSArray, NSData, NSDictionary, ns_string};
@@ -65,7 +130,9 @@ pub fn read_image(image: &[u8]) -> Result<Vec<Row>, &'static str> {
         let requests: &[&VNRequest] = &[&request];
         handler
             .performRequests_error(&NSArray::from_slice(requests))
-            .map_err(|_| "Không đọc được ảnh này. Hãy dùng ảnh JPG, PNG hoặc HEIC.")?;
+            .map_err(|_| UNREADABLE)?;
+        let gray = gray(image).ok_or(UNREADABLE)?;
+        let (width, height) = (gray.width as f64, (gray.pixels.len() / gray.width) as f64);
         let pieces = request
             .results()
             .map(|lines| lines.to_vec())
@@ -78,22 +145,31 @@ pub fn read_image(image: &[u8]) -> Result<Vec<Row>, &'static str> {
                     .iter()
                     .map(|reading| reading.string().to_string())
                     .collect();
-                let text = mark_doubts(&readings)?;
                 // SAFETY: chỉ đọc thuộc tính của kết quả đã có.
-                let (left, right, bottom) =
-                    unsafe { (line.topLeft(), line.topRight(), line.bottomLeft()) };
-                let width = (right.x - left.x).max(f64::EPSILON);
-                Some(Piece {
-                    text,
-                    left: left.x,
-                    middle: (left.y + bottom.y) / 2.0,
-                    width,
-                    height: left.y - bottom.y,
-                    slope: (right.y - left.y) / width,
-                })
+                let (top_left, top_right, bottom_left, bottom_right) = unsafe {
+                    (
+                        line.topLeft(),
+                        line.topRight(),
+                        line.bottomLeft(),
+                        line.bottomRight(),
+                    )
+                };
+                let mut piece = Piece {
+                    text: mark_doubts(&readings)?,
+                    left: (top_left.x + bottom_left.x) / 2.0 * width,
+                    right: (top_right.x + bottom_right.x) / 2.0 * width,
+                    middle: (1.0
+                        - (top_left.y + bottom_left.y + top_right.y + bottom_right.y) / 4.0)
+                        * height,
+                    height: (top_left.y - bottom_left.y) * height,
+                    slope: (top_left.y - top_right.y) * height
+                        / ((top_right.x - top_left.x) * width).max(1.0),
+                };
+                piece.slope = slope(&gray, &piece);
+                Some(piece)
             })
-            .collect();
-        Ok(rows(pieces))
+            .collect::<Vec<_>>();
+        Ok(page(&pieces))
     })
 }
 
@@ -117,35 +193,102 @@ fn mark_doubts(readings: &[String]) -> Option<String> {
     Some(text.into_iter().collect())
 }
 
-/// Ghép các mẩu chữ cùng dòng, kể cả khi ảnh chụp nghiêng.
+/// Đo độ nghiêng của một dòng chữ. Vision hay báo là nằm ngang dù ảnh nghiêng vài độ, nên phải đo
+/// trên điểm ảnh: cộng độ sáng dọc theo dòng chữ, đúng góc thì mép trên và mép dưới của chữ rõ nhất.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn rows(mut pieces: Vec<Piece>) -> Vec<Row> {
-    // Mẩu chữ dài cho độ nghiêng đúng hơn mẩu ngắn.
-    pieces.sort_by(|a, b| b.width.total_cmp(&a.width));
-    let mut slopes: Vec<f64> = pieces[..pieces.len().div_ceil(2)]
+fn slope(gray: &Gray, piece: &Piece) -> f64 {
+    let rows = gray.pixels.len() / gray.width;
+    let center = (piece.left + piece.right) / 2.0;
+    let columns = piece.left.max(0.0) as usize..(piece.right as usize).min(gray.width);
+    let reach = (piece.height * 0.7).ceil();
+    let pixel = |x: usize, y: usize| f64::from(gray.pixels[y.min(rows - 1) * gray.width + x]);
+    let sharpness = |slope: f64| {
+        let mut sums = vec![0.0; 2 * reach as usize + 1];
+        for x in columns.clone() {
+            let top = (piece.middle + slope * (x as f64 - center) - reach).clamp(0.0, rows as f64);
+            let part = top.fract();
+            for (offset, sum) in sums.iter_mut().enumerate() {
+                let y = top as usize + offset;
+                *sum += pixel(x, y) * (1.0 - part) + pixel(x, y + 1) * part;
+            }
+        }
+        sums.windows(2)
+            .map(|pair: &[f64]| (pair[1] - pair[0]).powi(2))
+            .sum::<f64>()
+    };
+    let best = |middle: f64, step: f64, count: i32| {
+        (-count..=count)
+            .map(|index| middle + step * f64::from(index))
+            .map(|slope| (sharpness(slope), slope))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(middle, |(_, slope)| slope)
+    };
+    // Nghiêng nhiều thì Vision báo gần đúng, nghiêng ít thì báo 0: dò quanh số đó.
+    best(best(piece.slope, 0.0125, 16), 0.0025, 5)
+}
+
+/// Ghép các mẩu chữ thành hàng. Các mẩu nghiêng khác nhau, như ảnh chụp xéo, vẫn phải cho cùng một
+/// cách ghép thì mới tin.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn page(pieces: &[Piece]) -> Page {
+    // Mẩu ngắn đo không chính xác nên chỉ dùng nửa dài hơn.
+    let mut longest: Vec<&Piece> = pieces.iter().collect();
+    longest.sort_by(|a, b| (b.right - b.left).total_cmp(&(a.right - a.left)));
+    let mut slopes: Vec<f64> = longest[..longest.len().div_ceil(2)]
         .iter()
         .map(|piece| piece.slope)
         .collect();
     slopes.sort_by(f64::total_cmp);
-    let slope = slopes.get(slopes.len() / 2).copied().unwrap_or(0.0);
-    for piece in &mut pieces {
-        piece.middle -= slope * piece.left;
-    }
-    pieces.sort_by(|a, b| b.middle.total_cmp(&a.middle));
-    let mut rows: Vec<Vec<Piece>> = Vec::new();
-    for piece in pieces {
-        match rows.last_mut() {
-            Some(row) if row[0].middle - piece.middle < row[0].height.min(piece.height) / 2.0 => {
-                row.push(piece);
+    let at = |part: usize| slopes.get(slopes.len() * part / 8).copied().unwrap_or(0.0);
+    let (rows, sure) = rows_at(pieces, at(4));
+    let aligned = sure
+        && [at(1), at(7)]
+            .iter()
+            .all(|slope| rows_at(pieces, *slope) == (rows.clone(), true));
+    Page { rows, aligned }
+}
+
+/// Ghép hàng theo một độ nghiêng. `false` khi có số tiền nằm lưng chừng giữa hai hàng.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn rows_at(pieces: &[Piece], slope: f64) -> (Vec<Row>, bool) {
+    let level = |piece: &Piece| piece.middle - slope * (piece.left + piece.right) / 2.0;
+    let mut pieces: Vec<(f64, &Piece)> = pieces.iter().map(|piece| (level(piece), piece)).collect();
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Mẩu cùng hàng với số tiền phải gần hơn hẳn so với mẩu ở hàng khác.
+    let sure = pieces.iter().all(|(y, money)| {
+        let mut same_row: f64 = 0.0;
+        let mut other_row = f64::INFINITY;
+        for (other_y, other) in &pieces {
+            let height = money.height.min(other.height);
+            let gap = (y - other_y).abs();
+            if other.right > money.left && money.right > other.left {
+                continue;
             }
-            _ => rows.push(vec![piece]),
+            if gap < height / 2.0 {
+                same_row = same_row.max(gap);
+            } else if gap < height * 0.85 {
+                other_row = 0.0;
+            } else {
+                other_row = other_row.min(gap);
+            }
+        }
+        tokens(&money.text).is_empty() || other_row > 0.0 && same_row * 2.0 <= other_row
+    });
+    let mut rows: Vec<Vec<(f64, &Piece)>> = Vec::new();
+    for (y, piece) in pieces {
+        match rows.last_mut() {
+            Some(row) if y - row[0].0 < row[0].1.height.min(piece.height) / 2.0 => {
+                row.push((y, piece));
+            }
+            _ => rows.push(vec![(y, piece)]),
         }
     }
-    rows.into_iter()
+    let rows = rows
+        .into_iter()
         .map(|mut row| {
-            row.sort_by(|a, b| a.left.total_cmp(&b.left));
+            row.sort_by(|a, b| a.1.left.total_cmp(&b.1.left));
             let mut cells: Row = Vec::new();
-            for piece in row {
+            for (_, piece) in row {
                 // Đơn vị tiền đứng riêng thì thuộc về số bên trái.
                 match cells.last_mut() {
                     Some(cell)
@@ -154,16 +297,17 @@ fn rows(mut pieces: Vec<Piece>) -> Vec<Row> {
                         cell.push(' ');
                         cell.push_str(&piece.text);
                     }
-                    _ => cells.push(piece.text),
+                    _ => cells.push(piece.text.clone()),
                 }
             }
             cells
         })
-        .collect()
+        .collect();
+    (rows, sure)
 }
 
 /// `today` dạng 2026-12-31: ngày sau hôm nay không phải ngày giao dịch.
-pub fn understand(rows: &[Row], today: &str) -> Scan {
+pub fn understand(Page { rows, aligned }: &Page, today: &str) -> Scan {
     let moneys = moneys(rows);
     // Có chữ số không chắc nghĩa là ảnh mờ: Vision có thể bỏ sót cả dòng, như "không thành công".
     let blurry = rows.iter().flatten().any(|cell| cell.contains(DOUBT));
@@ -174,7 +318,6 @@ pub fn understand(rows: &[Row], today: &str) -> Scan {
             ..Scan::default()
         };
     }
-    let note = note(rows);
     let mut amounts: Vec<Found> = Vec::new();
     for money in &moneys {
         if let Some(amount) = money.amount
@@ -182,10 +325,21 @@ pub fn understand(rows: &[Row], today: &str) -> Scan {
         {
             amounts.push(Found {
                 amount,
-                label: money.label.chars().take(60).collect(),
+                label: if *aligned {
+                    money.label.chars().take(60).collect()
+                } else {
+                    String::new()
+                },
             });
         }
     }
+    if !aligned {
+        return Scan {
+            amounts,
+            ..Scan::default()
+        };
+    }
+    let note = note(rows);
     Scan {
         amount,
         date: date(rows, today),
@@ -361,6 +515,8 @@ fn words(text: &str) -> String {
 fn rank(label: &str) -> Rank {
     // "Tổng tiền (đã gồm VAT)": phần giải thích không đổi nghĩa của nhãn.
     let label = words(label.split('(').next().unwrap_or_default());
+    // "Biến động số dư" là tiêu đề thông báo, không phải nhãn của số dư.
+    let label = label.replace(" bien dong so du ", " ");
     let label = [" da bao gom ", " bao gom ", " da gom "]
         .iter()
         .fold(label.as_str(), |label, cut| {
@@ -1000,7 +1156,11 @@ mod tests {
                     .collect()
             })
             .collect();
-        understand(&rows, TODAY)
+        let page = Page {
+            rows,
+            aligned: true,
+        };
+        understand(&page, TODAY)
     }
 
     fn amount(text: &str) -> Option<i64> {
@@ -1160,6 +1320,7 @@ mod tests {
             "TK 0123 GD: +2,500,000VND 24/12/26 09:00\nSD: 5,710,000VND",
             "Bạn đã nhận được 700.000đ từ LE GIA",
             "Tiền vào tài khoản\n8.000.000 VND",
+            "Biến động số dư\n+5.000.000 VND\nSố dư cuối | 12.340.000 VND\nNội dung | LUONG",
             "Giao dịch không thành công\n400.000đ",
         ] {
             let found = scan(text);
@@ -1217,26 +1378,89 @@ mod tests {
         assert_eq!(scan("Siêu thị, vé xem phim").category, None);
     }
 
+    /// Hóa đơn hai cột xoay một góc, chữ cao 30, hai cột cách xa nhau.
+    fn receipt(degrees: f64, spacing: f64) -> Vec<Piece> {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let labels = ["Sữa", "Tổng cộng", "Tiền khách đưa", "Tiền thối lại"];
+        let moneys = ["237.000", "237.000", "500.000", "263.000"];
+        let mut pieces = Vec::new();
+        for (index, (label, money)) in labels.iter().zip(moneys).enumerate() {
+            for (text, x, half) in [(*label, 150.0, 100.0), (money, 840.0, 60.0)] {
+                let y = 100.0 + spacing * index as f64;
+                let (x, y) = (x * cos - y * sin, x * sin + y * cos);
+                pieces.push(Piece {
+                    text: text.to_string(),
+                    left: x - half,
+                    right: x + half,
+                    middle: y,
+                    height: 30.0,
+                    // Đo trên điểm ảnh luôn lệch một chút.
+                    slope: sin / cos + 0.003 * (index as f64 - 1.5),
+                });
+            }
+        }
+        pieces
+    }
+
     #[test]
-    fn tilted_text_is_joined_into_rows() {
-        // Ảnh nghiêng: ô bên phải thấp hơn ô bên trái cùng hàng cả một dòng.
-        let piece = |text: &str, left: f64, middle: f64| Piece {
-            text: text.to_string(),
-            left,
-            middle: middle - 0.1 * left,
-            width: 0.2,
-            height: 0.03,
-            slope: -0.1,
-        };
-        let found = rows(vec![
-            piece("0", 0.7, 0.45),
-            piece("Phí", 0.1, 0.45),
-            piece("đ", 0.9, 0.5),
-            piece("50.000", 0.7, 0.5),
-            piece("Số tiền", 0.1, 0.5),
-        ]);
-        assert_eq!(found, [["Số tiền", "50.000 đ"], ["Phí", "0"]]);
-        assert!(rows(Vec::new()).is_empty());
+    fn tilted_receipts_never_take_money_from_another_row() {
+        for degrees in -12..=12_i32 {
+            for spacing in [36.0, 48.0, 70.0, 100.0] {
+                let page = page(&receipt(f64::from(degrees), spacing));
+                let amount = understand(&page, TODAY).amount;
+                let context = format!("{degrees} độ, cách {spacing}: {:?}", page.rows);
+                if page.aligned {
+                    assert_eq!(amount, Some(237_000), "{context}");
+                } else {
+                    assert_eq!(amount, None, "{context}");
+                }
+                // Góc thường gặp khi chụp tay thì phải đọc được, không chỉ để trống.
+                assert!(page.aligned || degrees.abs() > 6, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn slope_is_measured_from_the_pixels() {
+        for expected in [-0.1, -0.05, 0.0, 0.03, 0.1] {
+            // Một dòng "chữ": các nét đứng cao 20, cách đều, nằm trên đường nghiêng.
+            let mut gray = Gray {
+                width: 300,
+                pixels: vec![255; 300 * 100],
+            };
+            for x in (50..250).filter(|x| x % 8 < 4) {
+                let middle = 50.0 + expected * (x as f64 - 150.0);
+                for y in (middle - 10.0) as usize..(middle + 10.0) as usize {
+                    gray.pixels[y * 300 + x] = 0;
+                }
+            }
+            let piece = Piece {
+                text: String::new(),
+                left: 50.0,
+                right: 250.0,
+                middle: 50.0,
+                height: 28.0,
+                slope: 0.0,
+            };
+            let measured = slope(&gray, &piece);
+            assert!((measured - expected).abs() < 0.01, "{expected}: {measured}");
+        }
+    }
+
+    #[test]
+    fn money_halfway_between_two_labels_is_left_blank() {
+        let mut pieces = receipt(0.0, 50.0);
+        for piece in &mut pieces {
+            if piece.left > 500.0 {
+                piece.middle += 20.0;
+            }
+        }
+        let found = understand(&page(&pieces), TODAY);
+        assert_eq!((found.amount, found.note.as_str()), (None, ""));
+        // Vẫn chọn được, nhưng không kèm nhãn vì nhãn có thể sai.
+        assert_eq!(found.amounts.len(), 3);
+        assert!(found.amounts.iter().all(|found| found.label.is_empty()));
+        assert!(page(&[]).rows.is_empty());
     }
 
     #[test]
