@@ -2,15 +2,20 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::Path as FilePath;
 
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook, XlsxError};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{SqliteExecutor, SqlitePool};
+use tokio::task::spawn_blocking;
+
+use crate::scan::{self, Scan};
 
 const PAGE: &str = include_str!("index.html");
 
@@ -26,8 +31,11 @@ const CATEGORIES: [&str; 7] = [
 ];
 
 /// 100 tỷ đồng: chặn gõ thừa số 0, và để tổng không vượt quá số nguyên trình duyệt đọc đúng.
-const MAX_AMOUNT: i64 = 100_000_000_000;
-const MAX_NOTE_LENGTH: usize = 200;
+pub const MAX_AMOUNT: i64 = 100_000_000_000;
+pub const MAX_NOTE_LENGTH: usize = 200;
+
+/// Phải khớp với `maxImageSize` trong `index.html`.
+const MAX_IMAGE_SIZE: usize = 20 * 1024 * 1024;
 
 type ExpenseRow = (i64, String, String, i64, String);
 type Failure = (StatusCode, &'static str);
@@ -165,6 +173,10 @@ pub fn router(db: SqlitePool) -> Router {
         .route("/expenses/{id}", put(update).delete(remove))
         .route("/limit", put(set_limit))
         .route("/export", get(export))
+        .route(
+            "/scan",
+            post(scan_image).layer(DefaultBodyLimit::max(MAX_IMAGE_SIZE)),
+        )
         .route("/recurring", get(list_recurring).post(create_recurring))
         .route(
             "/recurring/{id}",
@@ -353,7 +365,7 @@ async fn search(
 }
 
 /// Chữ thường, không dấu: "Tiền nhà" thành "tien nha".
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     text.to_lowercase()
         .chars()
         // Dấu gõ rời, đứng sau chữ cái.
@@ -365,7 +377,7 @@ fn plain(text: &str) -> String {
             'ò'..='õ' | 'ơ' | 'ọ'..='ợ' => 'o',
             'ù' | 'ú' | 'ũ' | 'ư' | 'ụ'..='ự' => 'u',
             'ý' | 'ỳ'..='ỹ' => 'y',
-            'đ' => 'd',
+            'đ' | 'ð' => 'd',
             _ => letter,
         })
         .collect()
@@ -607,6 +619,23 @@ async fn record_due(db: &SqlitePool, today: &str) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
+/// Đọc ảnh giao dịch hoặc hóa đơn. Ảnh chỉ nằm trong bộ nhớ, không lưu và không ghi log.
+async fn scan_image(
+    State(db): State<SqlitePool>,
+    image: Result<Bytes, BytesRejection>,
+) -> Result<Json<Scan>, Failure> {
+    let image = image.map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "Ảnh lớn hơn 20 MB"))?;
+    let today: String = sqlx::query_scalar("SELECT date('now', 'localtime')")
+        .fetch_one(&db)
+        .await
+        .map_err(server_error)?;
+    let rows = spawn_blocking(move || scan::read_image(&image))
+        .await
+        .map_err(server_error)?
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    Ok(Json(scan::understand(&rows, &today)))
+}
+
 fn changed_one(rows: u64) -> Result<StatusCode, Failure> {
     if rows == 0 {
         return Err((StatusCode::NOT_FOUND, "Không có khoản chi này"));
@@ -820,6 +849,26 @@ mod tests {
             assert_eq!(plain(letters), expected);
             assert_eq!(plain(&letters.to_uppercase()), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn bad_images_are_rejected_and_nothing_is_saved() {
+        let file = TempDb::new("scan");
+        let db = file.open().await;
+        for (size, status) in [
+            (10, StatusCode::BAD_REQUEST),
+            (MAX_IMAGE_SIZE + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let request = Request::post("/scan")
+                .body(Body::from(vec![0; size]))
+                .unwrap();
+            assert_eq!(send(&db, request).await.status(), status);
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM expenses")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]

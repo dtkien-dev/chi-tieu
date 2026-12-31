@@ -1,4 +1,5 @@
 mod app;
+mod scan;
 
 use std::error::Error;
 
