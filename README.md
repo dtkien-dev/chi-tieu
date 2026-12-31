@@ -22,6 +22,7 @@ Dữ liệu nằm trong file `chi-tieu.db` ở folder dự án, dù chạy lện
 - Ô số tiền nhận `45000`, `45.000` hoặc `45,000`. Không nhận `45k` hay `45.5`, để không ghi nhầm số tiền.
 - Ngày không có thật như 30/2 bị từ chối.
 - Nhập nhầm thì bấm Sửa. Xóa nhầm thì bấm Hoàn tác ngay, nút mất khi có thông báo khác hoặc tải lại trang.
+- Tìm theo ghi chú không phân biệt hoa thường và dấu, nên "tien nha" ra "Tiền nhà", nhưng "chợ" cũng ra "cho".
 - Mức chi tối đa dùng chung cho mọi tháng. Vượt mức thì trang báo, nhưng vẫn cho ghi tiếp.
 
 ## API
@@ -29,6 +30,7 @@ Dữ liệu nằm trong file `chi-tieu.db` ở folder dự án, dù chạy lện
 | Yêu cầu | Kết quả |
 |---|---|
 | `GET /expenses?month=2026-12` | `200` và `{"total", "previous", "limit", "categories", "expenses"}`, `previous` là tổng tháng trước |
+| `GET /search?text=tien%20nha` | `200` và `{"total", "expenses"}` của mọi tháng |
 | `POST /expenses` với `{"date", "category", "amount", "note"}` | `201`, hoặc `400` nếu dữ liệu sai |
 | `PUT /expenses/{id}`, nội dung như `POST` | `204`, `400` nếu dữ liệu sai, `404` nếu không có |
 | `DELETE /expenses/{id}` | `204`, hoặc `404` nếu không có |
