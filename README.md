@@ -1,6 +1,6 @@
 # Chi tiêu
 
-Trang web nhỏ chạy trên máy của bạn: ghi khoản chi hằng ngày, xem tổng theo tháng và theo loại, so với tháng trước, đặt mức chi tối đa và tải file Excel.
+Trang web nhỏ chạy trên máy của bạn: ghi khoản chi hằng ngày, xem tổng theo tháng và theo loại, so với tháng trước, xem biểu đồ chi theo ngày, đặt mức chi tối đa và tải file Excel.
 
 Đây là dự án học Rust: web với `axum`, database SQLite, kiểm tra dữ liệu nhập và test HTTP.
 
@@ -37,7 +37,7 @@ Dữ liệu nằm trong file `chi-tieu.db` ở folder dự án, dù chạy lện
 
 ## Giới hạn
 
-Server chỉ nhận kết nối từ chính máy này và chưa có đăng nhập. File dữ liệu không được mã hóa. Chưa có biểu đồ hay đồng bộ điện thoại.
+Server chỉ nhận kết nối từ chính máy này và chưa có đăng nhập. File dữ liệu không được mã hóa. Chưa đồng bộ điện thoại.
 
 ## Test
 
