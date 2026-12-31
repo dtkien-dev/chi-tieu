@@ -29,6 +29,13 @@
   progress { width: 100%; }
   #limit { grid-template-columns: 1fr; }
   #usage { margin-bottom: 1rem; }
+  #daily { margin: 1.5rem 0; }
+  #days { display: flex; height: 8rem; margin-top: .5rem; border-bottom: var(--line); }
+  #days > span { flex: 1; display: flex; align-items: flex-end; justify-content: center; }
+  #days i { width: calc(100% - 2px); max-width: 24px; border-radius: 4px 4px 0 0; background: light-dark(#257de0, #338ced); }
+  #days > .selected i { filter: brightness(1.25); }
+  #ticks { display: flex; font-size: .875rem; opacity: .75; }
+  #ticks > span { flex: 1; width: 0; display: flex; justify-content: center; }
   .money { font-variant-numeric: tabular-nums; white-space: nowrap; }
 </style>
 </head>
@@ -74,6 +81,11 @@
   <span id="usage-text"></span>
 </div>
 <ul id="categories"></ul>
+<figure id="daily">
+  <figcaption>Chi theo ngày<br><span id="day"></span></figcaption>
+  <div id="days" role="img"></div>
+  <div id="ticks" aria-hidden="true"></div>
+</figure>
 <h3>Các khoản chi</h3>
 <p id="empty" hidden>Tháng này chưa có khoản chi nào.</p>
 <ul id="expenses"></ul>
@@ -235,7 +247,43 @@
     $("#export").download = `chi-tieu-${month}.xlsx`;
     $("#categories").replaceChildren(...data.categories.map((c) => item(c.category, comparison(c), c.total)));
     $("#expenses").replaceChildren(...data.expenses.map(expenseItem));
+    showDays(data.expenses);
     $("#empty").hidden = data.expenses.length > 0;
+  }
+
+  // Mỗi ngày một cột. Rê chuột hoặc chạm vào cột để xem số tiền, mặc định là ngày chi nhiều nhất.
+  function showDays(expenses) {
+    $("#daily").hidden = expenses.length === 0;
+    if (expenses.length === 0) return;
+    const [year, number] = month.split("-").map(Number);
+    const totals = Array(new Date(year, number, 0).getDate()).fill(0);
+    for (const { date, amount } of expenses) totals[Number(date.slice(8)) - 1] += amount;
+    const highest = Math.max(...totals);
+    const top = totals.indexOf(highest);
+    const columns = totals.map((total, index) => {
+      const column = document.createElement("span");
+      if (total) {
+        const bar = document.createElement("i");
+        bar.style.height = `max(2px, ${total / highest * 100}%)`;
+        column.append(bar);
+      }
+      column.addEventListener("pointerenter", () => select(index));
+      return column;
+    });
+    function select(index) {
+      columns.forEach((column, i) => column.classList.toggle("selected", i === index));
+      $("#day").textContent = `Ngày ${index + 1}: ${money(totals[index])}` + (index === top ? " (cao nhất)" : "");
+    }
+    $("#days").onpointerleave = () => select(top);
+    $("#days").replaceChildren(...columns);
+    $("#days").setAttribute("aria-label", totals
+      .flatMap((total, index) => total ? `Ngày ${index + 1}: ${money(total)}` : []).join("; "));
+    $("#ticks").replaceChildren(...totals.map((_, index) => {
+      const tick = document.createElement("span");
+      if (index === 0 || (index + 1) % 5 === 0) tick.textContent = index + 1;
+      return tick;
+    }));
+    select(top);
   }
 
   // "cả tháng trước": tháng này có thể chưa hết nên số còn tăng.
