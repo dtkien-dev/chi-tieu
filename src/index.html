@@ -12,6 +12,9 @@
   label { display: grid; gap: .25rem; min-width: 0; }
   input, select, button { font: inherit; padding: .5rem .75rem; box-sizing: border-box; min-width: 0; }
   input, select { width: 100%; }
+  #scan { margin-bottom: 1.5rem; }
+  #scan small { opacity: .75; }
+  output button { margin: .5rem .5rem 0 0; max-width: 100%; }
   .buttons { grid-column: 1 / -1; display: flex; gap: .5rem; }
   .buttons button:first-child { flex: 1; }
   output { display: block; min-height: 1.5em; margin-top: 1rem; overflow-wrap: anywhere; }
@@ -42,12 +45,16 @@
 </head>
 <body>
 <h1>Chi tiêu</h1>
+<label id="scan">Điền từ ảnh giao dịch hoặc hóa đơn
+  <input type="file" accept="image/*,.heic">
+  <small>Có thể kéo thả hoặc dán ảnh vào trang. Ảnh được đọc ngay trên máy này và không được lưu lại.</small>
+</label>
 <form id="expense">
   <label>Số tiền (đồng)
     <input name="amount" required autofocus inputmode="numeric" autocomplete="off" placeholder="45.000">
   </label>
   <label>Loại
-    <select name="category">
+    <select name="category" required>
       <option>Ăn uống</option>
       <option>Đi lại</option>
       <option>Nhà cửa</option>
@@ -186,6 +193,67 @@
   $("#cancel").addEventListener("click", () => {
     edit(null);
     output.textContent = "";
+  });
+
+  const maxImageSize = 20 * 1024 * 1024;
+  let scanning = 0; // lần đọc ảnh mới nhất
+
+  // Chỉ điền vào ô nhập, người dùng tự bấm ghi. Không chắc thì để trống.
+  async function scan(image) {
+    if (image.size > maxImageSize) {
+      output.textContent = "Ảnh lớn hơn 20 MB.";
+      return;
+    }
+    const current = ++scanning;
+    output.textContent = "Đang đọc ảnh…";
+    const response = await request("/scan", { method: "POST", body: image });
+    if (!response) return;
+    const { amount, date, category, note, amounts, refused } = await response.json();
+    if (current !== scanning) return; // Đã chọn ảnh khác trong lúc chờ.
+    if (refused || !(amounts.length || date || note)) {
+      output.textContent = refused ?? "Không thấy thông tin giao dịch trong ảnh.";
+      return;
+    }
+    edit(null);
+    fields.amount.value = amount?.toLocaleString("vi-VN") ?? "";
+    fields.date.value = date ?? "";
+    fields.category.value = category ?? "";
+    fields.note.value = note;
+    const missing = [["số tiền", amount], ["ngày", date], ["loại", category]]
+      .flatMap(([name, value]) => value === null ? name : []);
+    output.textContent = "Đã đọc ảnh, chưa ghi. Hãy kiểm tra lại từng ô rồi bấm Ghi khoản chi."
+      + (missing.length ? ` Chưa chắc nên để trống: ${missing.join(", ")}.` : "");
+    if (amounts.length > 1 || amounts.length && amount === null) {
+      output.append(" Các số tiền trong ảnh, bấm để chọn:", document.createElement("br"));
+      output.append(...amounts.map((found) => {
+        const button = document.createElement("button");
+        button.textContent = (found.label ? found.label + ": " : "") + money(found.amount);
+        button.addEventListener("click", () => {
+          fields.amount.value = found.amount.toLocaleString("vi-VN");
+        });
+        return button;
+      }));
+    }
+  }
+  $("#scan input").addEventListener("change", (event) => {
+    const [image] = event.target.files;
+    if (image) scan(image);
+    event.target.value = ""; // Để chọn lại được đúng ảnh này.
+  });
+  document.addEventListener("paste", (event) => {
+    const [image] = event.clipboardData.files;
+    if (!image) return;
+    event.preventDefault();
+    scan(image);
+  });
+  document.addEventListener("dragover", (event) => {
+    if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+  });
+  document.addEventListener("drop", (event) => {
+    const [image] = event.dataTransfer.files;
+    if (!image) return;
+    event.preventDefault();
+    scan(image);
   });
 
   function item(title, detail, amount) {
