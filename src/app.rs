@@ -9,8 +9,8 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook, XlsxError};
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{SqliteExecutor, SqlitePool};
 
 const PAGE: &str = include_str!("index.html");
 
@@ -77,6 +77,26 @@ struct NewLimit {
 }
 
 #[derive(Deserialize)]
+struct NewRecurring {
+    /// Từ 1 đến 31. Tháng ngắn hơn thì lấy ngày cuối tháng.
+    day: i64,
+    category: String,
+    amount: i64,
+    note: String,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Recurring {
+    id: i64,
+    day: i64,
+    category: String,
+    amount: i64,
+    note: String,
+    /// Ngày sẽ ghi khoản chi tiếp theo.
+    next: String,
+}
+
+#[derive(Deserialize)]
 struct MonthQuery {
     /// Dạng `2026-12`.
     month: String,
@@ -107,6 +127,20 @@ pub async fn open(path: impl AsRef<FilePath>) -> Result<SqlitePool, sqlx::Error>
     )
     .execute(&db)
     .await?;
+    // recorded: tháng gần nhất đã ghi, dạng 2026-12. Nhờ nó mà xóa khoản đã ghi thì khoản đó không hiện lại.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS recurring (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            day INTEGER NOT NULL,
+            category TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            note TEXT NOT NULL,
+            next TEXT NOT NULL,
+            recorded TEXT NOT NULL DEFAULT ''
+        )",
+    )
+    .execute(&db)
+    .await?;
     Ok(db)
 }
 
@@ -117,20 +151,17 @@ pub fn router(db: SqlitePool) -> Router {
         .route("/expenses/{id}", put(update).delete(remove))
         .route("/limit", put(set_limit))
         .route("/export", get(export))
+        .route("/recurring", get(list_recurring).post(create_recurring))
+        .route(
+            "/recurring/{id}",
+            put(update_recurring).delete(remove_recurring),
+        )
         .with_state(db)
 }
 
 /// Kiểm tra khoản chi và bỏ khoảng trắng thừa ở ghi chú.
 async fn check(db: &SqlitePool, mut expense: NewExpense) -> Result<NewExpense, Failure> {
-    let bad = |message| Err((StatusCode::BAD_REQUEST, message));
-    check_amount(expense.amount)?;
-    if !CATEGORIES.contains(&expense.category.as_str()) {
-        return bad("Không có loại chi này");
-    }
-    expense.note = expense.note.trim().to_string();
-    if expense.note.chars().count() > MAX_NOTE_LENGTH {
-        return bad("Ghi chú dài tối đa 200 ký tự");
-    }
+    expense.note = check_details(expense.amount, &expense.category, &expense.note)?;
     // SQLite đổi ngày không có thật thành ngày khác (30/2 thành 2/3), nên ngày đúng là ngày giữ nguyên.
     let real_date: bool = sqlx::query_scalar("SELECT date(?1) IS ?1")
         .bind(&expense.date)
@@ -138,9 +169,23 @@ async fn check(db: &SqlitePool, mut expense: NewExpense) -> Result<NewExpense, F
         .await
         .map_err(server_error)?;
     if !real_date {
-        return bad("Ngày không hợp lệ");
+        return Err((StatusCode::BAD_REQUEST, "Ngày không hợp lệ"));
     }
     Ok(expense)
+}
+
+/// Trả về ghi chú đã bỏ khoảng trắng thừa.
+fn check_details(amount: i64, category: &str, note: &str) -> Result<String, Failure> {
+    let bad = |message| Err((StatusCode::BAD_REQUEST, message));
+    check_amount(amount)?;
+    if !CATEGORIES.contains(&category) {
+        return bad("Không có loại chi này");
+    }
+    let note = note.trim();
+    if note.chars().count() > MAX_NOTE_LENGTH {
+        return bad("Ghi chú dài tối đa 200 ký tự");
+    }
+    Ok(note.to_string())
 }
 
 fn check_amount(amount: i64) -> Result<(), Failure> {
@@ -207,6 +252,7 @@ async fn month(
     State(db): State<SqlitePool>,
     Query(MonthQuery { month }): Query<MonthQuery>,
 ) -> Result<Json<Month>, Failure> {
+    catch_up(&db).await.map_err(server_error)?;
     let expenses = load(&db, &month).await.map_err(server_error)?;
     let limit = sqlx::query_scalar("SELECT amount FROM spending_limit")
         .fetch_optional(&db)
@@ -271,6 +317,7 @@ async fn export(
     State(db): State<SqlitePool>,
     Query(MonthQuery { month }): Query<MonthQuery>,
 ) -> Result<impl IntoResponse, Failure> {
+    catch_up(&db).await.map_err(server_error)?;
     let expenses = load(&db, &month).await.map_err(server_error)?;
     let file = workbook(&expenses).map_err(server_error)?;
     let kind = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -316,6 +363,190 @@ async fn remove(State(db): State<SqlitePool>, Path(id): Path<i64>) -> Result<Sta
         .await
         .map_err(server_error)?;
     changed_one(removed.rows_affected())
+}
+
+async fn list_recurring(State(db): State<SqlitePool>) -> Result<Json<Vec<Recurring>>, Failure> {
+    catch_up(&db).await.map_err(server_error)?;
+    let rows: Vec<(i64, i64, String, i64, String, String)> = sqlx::query_as(
+        "SELECT id, day, category, amount, note, next FROM recurring ORDER BY day, id",
+    )
+    .fetch_all(&db)
+    .await
+    .map_err(server_error)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(id, day, category, amount, note, next)| Recurring {
+                id,
+                day,
+                category,
+                amount,
+                note,
+                next,
+            })
+            .collect(),
+    ))
+}
+
+async fn create_recurring(
+    State(db): State<SqlitePool>,
+    Json(new): Json<NewRecurring>,
+) -> Result<StatusCode, Failure> {
+    let new = check_recurring(new)?;
+    let today = catch_up(&db).await.map_err(server_error)?;
+    add_recurring(&db, &today, new)
+        .await
+        .map_err(server_error)?;
+    Ok(StatusCode::CREATED)
+}
+
+async fn update_recurring(
+    State(db): State<SqlitePool>,
+    Path(id): Path<i64>,
+    Json(new): Json<NewRecurring>,
+) -> Result<StatusCode, Failure> {
+    let new = check_recurring(new)?;
+    // Ghi các khoản đã tới hạn theo khai báo cũ trước khi đổi.
+    let today = catch_up(&db).await.map_err(server_error)?;
+    let updated = change_recurring(&db, &today, id, new)
+        .await
+        .map_err(server_error)?;
+    changed_one(updated)
+}
+
+async fn remove_recurring(
+    State(db): State<SqlitePool>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Failure> {
+    catch_up(&db).await.map_err(server_error)?;
+    let removed = sqlx::query("DELETE FROM recurring WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .map_err(server_error)?;
+    changed_one(removed.rows_affected())
+}
+
+fn check_recurring(mut new: NewRecurring) -> Result<NewRecurring, Failure> {
+    if !(1..=31).contains(&new.day) {
+        return Err((StatusCode::BAD_REQUEST, "Ngày trong tháng phải từ 1 đến 31"));
+    }
+    new.note = check_details(new.amount, &new.category, &new.note)?;
+    Ok(new)
+}
+
+async fn add_recurring(db: &SqlitePool, today: &str, new: NewRecurring) -> Result<(), sqlx::Error> {
+    let next = first_due(db, today, new.day, "").await?;
+    sqlx::query("INSERT INTO recurring (day, category, amount, note, next) VALUES (?, ?, ?, ?, ?)")
+        .bind(new.day)
+        .bind(new.category)
+        .bind(new.amount)
+        .bind(new.note)
+        .bind(next)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Trả về số khai báo đã đổi.
+async fn change_recurring(
+    db: &SqlitePool,
+    today: &str,
+    id: i64,
+    new: NewRecurring,
+) -> Result<u64, sqlx::Error> {
+    let recorded: Option<String> =
+        sqlx::query_scalar("SELECT recorded FROM recurring WHERE id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    let Some(recorded) = recorded else {
+        return Ok(0);
+    };
+    let next = first_due(db, today, new.day, &recorded).await?;
+    let updated = sqlx::query(
+        "UPDATE recurring SET day = ?, category = ?, amount = ?, note = ?, next = ? WHERE id = ?",
+    )
+    .bind(new.day)
+    .bind(new.category)
+    .bind(new.amount)
+    .bind(new.note)
+    .bind(next)
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(updated.rows_affected())
+}
+
+/// Ngày ghi đầu tiên từ hôm nay trở đi, bỏ qua tháng này nếu đã ghi.
+async fn first_due(
+    db: &SqlitePool,
+    today: &str,
+    day: i64,
+    recorded: &str,
+) -> Result<String, sqlx::Error> {
+    let this_month = due_date(db, today, 0, day).await?;
+    if this_month.as_str() < today || this_month[..7] <= *recorded {
+        return due_date(db, today, 1, day).await;
+    }
+    Ok(this_month)
+}
+
+/// Ngày `day` của tháng cách tháng của `from` `months` tháng, hoặc ngày cuối nếu tháng đó ngắn hơn.
+async fn due_date(
+    db: impl SqliteExecutor<'_>,
+    from: &str,
+    months: i64,
+    day: i64,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT min(date(first, (?3 - 1) || ' days'), date(first, '+1 month', '-1 day'))
+         FROM (SELECT date(?1, 'start of month', ?2 || ' months') AS first)",
+    )
+    .bind(from)
+    .bind(months)
+    .bind(day)
+    .fetch_one(db)
+    .await
+}
+
+/// Ghi các khoản lặp lại đã tới hạn. Trả về ngày hôm nay.
+async fn catch_up(db: &SqlitePool) -> Result<String, sqlx::Error> {
+    let today: String = sqlx::query_scalar("SELECT date('now', 'localtime')")
+        .fetch_one(db)
+        .await?;
+    record_due(db, &today).await?;
+    Ok(today)
+}
+
+async fn record_due(db: &SqlitePool, today: &str) -> Result<(), sqlx::Error> {
+    // IMMEDIATE: hai tab mở cùng lúc phải chờ nhau, nên không ghi trùng.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let due: Vec<(i64, i64, String)> =
+        sqlx::query_as("SELECT id, day, next FROM recurring WHERE next <= ?")
+            .bind(today)
+            .fetch_all(&mut *tx)
+            .await?;
+    for (id, day, mut next) in due {
+        while next.as_str() <= today {
+            sqlx::query(
+                "INSERT INTO expenses (date, category, amount, note)
+                 SELECT ?, category, amount, note FROM recurring WHERE id = ?",
+            )
+            .bind(&next)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            let following = due_date(&mut *tx, &next, 1, day).await?;
+            sqlx::query("UPDATE recurring SET recorded = substr(?, 1, 7), next = ? WHERE id = ?")
+                .bind(&next)
+                .bind(&following)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            next = following;
+        }
+    }
+    tx.commit().await
 }
 
 fn changed_one(rows: u64) -> Result<StatusCode, Failure> {
@@ -555,6 +786,157 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
         assert!(body.starts_with(b"PK"));
+    }
+
+    // Các test dưới dùng năm 2096 để ngày thật của máy không làm khoản nào tới hạn.
+
+    fn rent(day: i64, amount: i64) -> NewRecurring {
+        NewRecurring {
+            day,
+            category: "Nhà cửa".to_string(),
+            amount,
+            note: "tiền nhà".to_string(),
+        }
+    }
+
+    async fn saved(db: &SqlitePool) -> Vec<(String, i64)> {
+        sqlx::query_as("SELECT date, amount FROM expenses ORDER BY date, id")
+            .fetch_all(db)
+            .await
+            .unwrap()
+    }
+
+    fn row(date: &str, amount: i64) -> (String, i64) {
+        (date.to_string(), amount)
+    }
+
+    #[tokio::test]
+    async fn missed_months_are_recorded_once_on_the_last_day_of_short_months() {
+        let file = TempDb::new("catch-up");
+        let db = file.open().await;
+        add_recurring(&db, "2096-01-10", rent(31, 5)).await.unwrap();
+        record_due(&db, "2096-01-30").await.unwrap();
+        assert_eq!(saved(&db).await, []);
+
+        // Nhiều tab mở cùng lúc sau ba tháng server nghỉ.
+        let tabs: Vec<_> = (0..8)
+            .map(|_| {
+                let db = db.clone();
+                tokio::spawn(async move { record_due(&db, "2096-04-30").await })
+            })
+            .collect();
+        for tab in tabs {
+            tab.await.unwrap().unwrap();
+        }
+        db.close().await;
+        let db = file.open().await;
+        record_due(&db, "2096-04-30").await.unwrap();
+        let expected = ["2096-01-31", "2096-02-29", "2096-03-31", "2096-04-30"];
+        assert_eq!(saved(&db).await, expected.map(|date| row(date, 5)));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_recurring_expense_stays_deleted_and_can_be_restored() {
+        let file = TempDb::new("restore");
+        let db = file.open().await;
+        add_recurring(&db, "2096-03-05", rent(5, 7)).await.unwrap();
+        record_due(&db, "2096-03-05").await.unwrap();
+        let id = read(&db, "2096-03").await.expenses[0].id;
+
+        assert_eq!(delete(&db, id).await, StatusCode::NO_CONTENT);
+        record_due(&db, "2096-03-31").await.unwrap();
+        assert_eq!(saved(&db).await, []);
+
+        // Nút Hoàn tác gửi lại khoản vừa xóa.
+        add(&db, "2096-03-05", "Nhà cửa", 7, "tiền nhà").await;
+        record_due(&db, "2096-03-31").await.unwrap();
+        assert_eq!(saved(&db).await, [row("2096-03-05", 7)]);
+    }
+
+    #[tokio::test]
+    async fn changing_a_recurring_expense_only_affects_later_ones() {
+        let file = TempDb::new("change");
+        let db = file.open().await;
+        // Ngày 5 đã qua nên bắt đầu từ tháng sau. Sửa thành ngày 20 thì kịp tháng này.
+        add_recurring(&db, "2096-03-10", rent(5, 1)).await.unwrap();
+        record_due(&db, "2096-03-10").await.unwrap();
+        assert_eq!(saved(&db).await, []);
+        let changed = change_recurring(&db, "2096-03-10", 1, rent(20, 2)).await;
+        assert_eq!(changed.unwrap(), 1);
+        record_due(&db, "2096-03-20").await.unwrap();
+
+        // Tháng 3 đã ghi, nên dời sang ngày 25 không ghi thêm lần nữa.
+        change_recurring(&db, "2096-03-21", 1, rent(25, 3))
+            .await
+            .unwrap();
+        record_due(&db, "2096-04-25").await.unwrap();
+        let expected = [row("2096-03-20", 2), row("2096-04-25", 3)];
+        assert_eq!(saved(&db).await, expected);
+
+        let request = || Request::delete("/recurring/1").body(Body::empty()).unwrap();
+        assert_eq!(send(&db, request()).await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(send(&db, request()).await.status(), StatusCode::NOT_FOUND);
+        record_due(&db, "2096-12-31").await.unwrap();
+        assert_eq!(saved(&db).await, expected);
+    }
+
+    #[tokio::test]
+    async fn recurring_expenses_are_checked_and_listed() {
+        let file = TempDb::new("recurring");
+        let db = file.open().await;
+        let body = |day: i64, category: &str, amount: i64| {
+            format!(
+                r#"{{"day": {day}, "category": {category:?}, "amount": {amount}, "note": " mạng "}}"#
+            )
+        };
+        for bad in [
+            body(0, "Khác", 1),
+            body(32, "Khác", 1),
+            body(1, "Linh tinh", 1),
+            body(1, "Khác", 0),
+        ] {
+            let status = send_json(&db, "POST", "/recurring", bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let good = body(15, "Khác", 9);
+        let status = send_json(&db, "PUT", "/recurring/1", good.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let status = send_json(&db, "POST", "/recurring", good).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let request = Request::get("/recurring").body(Body::empty()).unwrap();
+        let body = to_bytes(send(&db, request).await.into_body(), 100_000)
+            .await
+            .unwrap();
+        let list: Vec<Recurring> = Json::from_bytes(&body).unwrap().0;
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].day, list[0].note.as_str()), (15, "mạng"));
+    }
+
+    #[tokio::test]
+    async fn an_older_database_keeps_its_data() {
+        let file = TempDb::new("older");
+        let options = SqliteConnectOptions::new()
+            .filename(&file.0)
+            .create_if_missing(true);
+        let old = SqlitePool::connect_with(options).await.unwrap();
+        for statement in [
+            "CREATE TABLE expenses (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL,
+             category TEXT NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL)",
+            "CREATE TABLE spending_limit (id INTEGER PRIMARY KEY CHECK (id = 1), amount INTEGER NOT NULL)",
+            "INSERT INTO expenses VALUES (4, '2096-01-02', 'Khác', 45, 'cũ')",
+            "INSERT INTO spending_limit VALUES (1, 100)",
+        ] {
+            sqlx::query(statement).execute(&old).await.unwrap();
+        }
+        old.close().await;
+
+        let db = file.open().await;
+        add_recurring(&db, "2096-01-03", rent(3, 5)).await.unwrap();
+        record_due(&db, "2096-01-03").await.unwrap();
+        let month = read(&db, "2096-01").await;
+        assert_eq!((month.total, month.limit), (50, Some(100)));
+        assert_eq!((month.expenses[1].id, month.expenses[1].amount), (4, 45));
     }
 
     #[test]

@@ -23,8 +23,9 @@
   li { display: flex; align-items: center; gap: 1rem; padding: .5rem 0; border-top: var(--line); }
   li > :first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   li small { display: block; opacity: .75; }
-  #expenses li { flex-wrap: wrap; justify-content: flex-end; gap: .5rem 1rem; }
-  #expenses li > :first-child { flex-basis: 11rem; }
+  :is(#expenses, #repeats) li { flex-wrap: wrap; justify-content: flex-end; gap: .5rem 1rem; }
+  :is(#expenses, #repeats) li > :first-child { flex-basis: 11rem; }
+  #repeats { margin-bottom: 1rem; }
   .actions { display: flex; gap: .5rem; }
   progress { width: 100%; }
   #limit { grid-template-columns: 1fr; }
@@ -99,6 +100,28 @@
   <div class="buttons"><button>Lưu mức</button></div>
 </form>
 
+<h3>Khoản lặp lại hằng tháng</h3>
+<p>Tới ngày thì khoản này tự được ghi. Ngày đã qua trong tháng này thì bắt đầu từ tháng sau.</p>
+<ul id="repeats"></ul>
+<form id="repeat">
+  <label>Số tiền (đồng)
+    <input name="amount" required inputmode="numeric" autocomplete="off" placeholder="3.000.000">
+  </label>
+  <label>Loại
+    <select name="category"></select>
+  </label>
+  <label>Ngày trong tháng (1 đến 31)
+    <input name="day" type="number" min="1" max="31" required>
+  </label>
+  <label>Ghi chú
+    <input name="note" maxlength="200" autocomplete="off" placeholder="Tiền nhà">
+  </label>
+  <div class="buttons">
+    <button>Thêm khoản lặp lại</button>
+    <button type="button" id="cancel-repeat" hidden>Hủy sửa</button>
+  </div>
+</form>
+
 <script>
   const $ = (selector) => document.querySelector(selector);
   const form = $("#expense");
@@ -122,7 +145,9 @@
   setInterval(() => {
     const old = today;
     today = currentDate();
-    if (today !== old && editing === null && fields.date.value === old) fields.date.value = today;
+    if (today === old) return;
+    if (editing === null && fields.date.value === old) fields.date.value = today;
+    refresh(); // Sang ngày mới có thể có khoản lặp lại tới hạn.
   }, 1000);
 
   // Nhận 45000, 45.000 hoặc 45,000. Không đoán 45.5 hay 45k, vì đoán sai là ghi sai tiền.
@@ -173,10 +198,7 @@
     const { id, date, category, amount, note } = expense;
     const day = date.split("-").reverse().join("/");
     const row = item(note || category, note ? `${day} · ${category}` : day, amount);
-    const remove = document.createElement("button");
-    remove.textContent = "Xóa";
-    remove.setAttribute("aria-label", `Xóa ${note || category} ${money(amount)}`);
-    remove.addEventListener("click", async () => {
+    const remove = async () => {
       if (!confirm(`Xóa khoản "${note || category}" ${money(amount)}?`)) return;
       const removed = await request("/expenses/" + id, { method: "DELETE" });
       if (removed) {
@@ -185,19 +207,26 @@
       }
       await show();
       if (removed) offerUndo(expense);
-    });
-    const change = document.createElement("button");
-    change.textContent = "Sửa";
-    change.setAttribute("aria-label", `Sửa ${note || category} ${money(amount)}`);
-    change.addEventListener("click", () => {
+    };
+    const change = () => {
       edit(expense);
       output.textContent = `Đang sửa "${note || category}" ${money(amount)}.`;
-    });
-    const actions = document.createElement("span");
-    actions.className = "actions";
-    actions.append(change, remove);
-    row.append(actions);
+    };
+    row.append(actions(`${note || category} ${money(amount)}`, change, remove));
     return row;
+  }
+
+  function actions(name, change, remove) {
+    const buttons = document.createElement("span");
+    buttons.className = "actions";
+    for (const [text, action] of [["Sửa", change], ["Xóa", remove]]) {
+      const button = document.createElement("button");
+      button.textContent = text;
+      button.setAttribute("aria-label", `${text} ${name}`);
+      button.addEventListener("click", action);
+      buttons.append(button);
+    }
+    return buttons;
   }
 
   // Nút nằm trong output nên mất khi có thông báo khác.
@@ -355,7 +384,71 @@
     await show();
   });
 
-  show();
+  const repeatForm = $("#repeat");
+  const repeatFields = repeatForm.elements;
+  let editingRepeat = null; // id của khoản lặp lại đang sửa
+  repeatFields.category.append(...[...fields.category.options].map((option) => option.cloneNode(true)));
+
+  function editRepeat(repeat) {
+    editingRepeat = repeat?.id ?? null;
+    repeatForm.reset();
+    if (repeat) {
+      repeatFields.amount.value = repeat.amount.toLocaleString("vi-VN");
+      repeatFields.category.value = repeat.category;
+      repeatFields.day.value = repeat.day;
+      repeatFields.note.value = repeat.note;
+      repeatFields.amount.focus();
+    }
+    $("#repeat button").textContent = repeat ? "Lưu khoản lặp lại" : "Thêm khoản lặp lại";
+    $("#cancel-repeat").hidden = !repeat;
+  }
+  $("#cancel-repeat").addEventListener("click", () => editRepeat(null));
+
+  function repeatItem(repeat) {
+    const { id, day, category, amount, note, next } = repeat;
+    const name = `${note || category} ${money(amount)}`;
+    const date = next.split("-").reverse().join("/");
+    const row = item(note || category, `${note ? category + " · " : ""}Ngày ${day} · Lần tới ${date}`, amount);
+    row.append(actions(`khoản lặp lại ${name}`, () => editRepeat(repeat), async () => {
+      if (!confirm(`Xóa khoản lặp lại ${name}? Các khoản đã ghi vẫn giữ nguyên.`)) return;
+      if (await request("/recurring/" + id, { method: "DELETE" })) {
+        output.textContent = "Đã xóa khoản lặp lại.";
+        if (editingRepeat === id) editRepeat(null);
+      }
+      await refresh();
+      output.scrollIntoView({ block: "center" });
+    }));
+    return row;
+  }
+
+  async function refresh() {
+    await show();
+    const response = await request("/recurring");
+    if (response) $("#repeats").replaceChildren(...(await response.json()).map(repeatItem));
+  }
+
+  repeatForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const amount = parseAmount(repeatFields.amount.value);
+    const body = {
+      amount,
+      category: repeatFields.category.value,
+      day: Number(repeatFields.day.value),
+      note: repeatFields.note.value,
+    };
+    if (amount === null) {
+      output.textContent = amountError;
+    } else if (editingRepeat === null
+      ? await send("/recurring", "POST", body)
+      : await send("/recurring/" + editingRepeat, "PUT", body)) {
+      output.textContent = "Đã lưu khoản lặp lại.";
+      editRepeat(null);
+      await refresh();
+    }
+    output.scrollIntoView({ block: "center" });
+  });
+
+  refresh();
 </script>
 </body>
 </html>
