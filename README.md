@@ -14,14 +14,14 @@ cargo run
 
 Mở http://127.0.0.1:3001 trên trình duyệt. Nhấn Ctrl+C trong Terminal để dừng.
 
-Dữ liệu nằm trong file `chi-tieu.db` ở folder đang chạy lệnh. Muốn sao lưu thì dừng server rồi chép file này.
+Dữ liệu nằm trong file `chi-tieu.db` ở folder dự án, dù chạy lệnh từ đâu. Muốn sao lưu thì dừng server rồi chép file này.
 
 ## Quy tắc
 
 - Tiền là số nguyên, đơn vị đồng, từ 1 đồng đến 100 tỷ đồng mỗi khoản.
 - Ô số tiền nhận `45000`, `45.000` hoặc `45,000`. Không nhận `45k` hay `45.5`, để không ghi nhầm số tiền.
 - Ngày không có thật như 30/2 bị từ chối.
-- Nhập nhầm thì bấm Sửa. Xóa rồi không khôi phục được.
+- Nhập nhầm thì bấm Sửa. Xóa nhầm thì bấm Hoàn tác ngay, nút mất khi có thông báo khác hoặc tải lại trang.
 - Mức chi tối đa dùng chung cho mọi tháng. Vượt mức thì trang báo, nhưng vẫn cho ghi tiếp.
 
 ## API
