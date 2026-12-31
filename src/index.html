@@ -14,6 +14,7 @@
   input, select { width: 100%; }
   #scan { margin-bottom: 1.5rem; }
   #scan small { opacity: .75; }
+  #backup { font-size: .875rem; overflow-wrap: anywhere; }
   output button { margin: .5rem .5rem 0 0; max-width: 100%; }
   .buttons { grid-column: 1 / -1; display: flex; gap: .5rem; }
   .buttons button:first-child { flex: 1; }
@@ -45,6 +46,7 @@
 </head>
 <body>
 <h1>Chi tiêu</h1>
+<p id="backup" role="status"></p>
 <label id="scan">Điền từ ảnh giao dịch hoặc hóa đơn
   <input type="file" accept="image/*,.heic">
   <small>Có thể kéo thả hoặc dán ảnh vào trang. Ảnh được đọc ngay trên máy này và không được lưu lại.</small>
@@ -549,6 +551,14 @@
     }
     output.scrollIntoView({ block: "center" });
   });
+
+  // Mất kết nối thì các thao tác khác đã báo, ở đây chỉ để trống.
+  async function showBackup() {
+    const text = await fetch("/backup").then((response) => response.text(), () => "");
+    if ($("#backup").textContent !== text) $("#backup").textContent = text;
+  }
+  setInterval(showBackup, 60_000);
+  showBackup();
 
   refresh();
 </script>
