@@ -68,6 +68,7 @@
   <button id="next" aria-label="Tháng sau">›</button>
 </nav>
 <p id="total"></p>
+<p id="comparison"></p>
 <div id="usage" hidden>
   <progress aria-labelledby="usage-text"></progress>
   <span id="usage-text"></span>
@@ -226,12 +227,22 @@
     const [year, number] = month.split("-");
     $("h2").textContent = `Tháng ${Number(number)}/${year}`;
     $("#total").textContent = money(data.total);
+    // Tháng trước không ghi gì thì không có gì để so.
+    const comparison = (c) => data.previous ? compare(c.total, c.previous) : "";
+    $("#comparison").textContent = comparison(data);
     showLimit(data.total, data.limit);
     $("#export").href = "/export?month=" + month;
     $("#export").download = `chi-tieu-${month}.xlsx`;
-    $("#categories").replaceChildren(...data.categories.map((c) => item(c.category, "", c.total)));
+    $("#categories").replaceChildren(...data.categories.map((c) => item(c.category, comparison(c), c.total)));
     $("#expenses").replaceChildren(...data.expenses.map(expenseItem));
     $("#empty").hidden = data.expenses.length > 0;
+  }
+
+  // "cả tháng trước": tháng này có thể chưa hết nên số còn tăng.
+  function compare(total, previous) {
+    if (total === previous) return "Bằng cả tháng trước";
+    const change = total > previous ? "Nhiều hơn" : "Ít hơn";
+    return `${change} ${money(Math.abs(total - previous))} so với cả tháng trước`;
   }
 
   function showLimit(total, limit) {

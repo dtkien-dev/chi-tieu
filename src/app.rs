@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::Path as FilePath;
 
@@ -52,11 +53,15 @@ struct Expense {
 struct CategoryTotal {
     category: String,
     total: i64,
+    /// Tổng của loại này trong tháng trước.
+    previous: i64,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Month {
     total: i64,
+    /// Tổng của tháng trước.
+    previous: i64,
     /// Mức chi tối đa, dùng chung cho mọi tháng.
     limit: Option<i64>,
     /// Loại chi nhiều nhất trước.
@@ -207,6 +212,17 @@ async fn month(
         .fetch_optional(&db)
         .await
         .map_err(server_error)?;
+    let previous: HashMap<String, i64> = sqlx::query_as(
+        "SELECT category, SUM(amount) FROM expenses
+         WHERE substr(date, 1, 7) = strftime('%Y-%m', ? || '-01', '-1 month')
+         GROUP BY category",
+    )
+    .bind(&month)
+    .fetch_all(&db)
+    .await
+    .map_err(server_error)?
+    .into_iter()
+    .collect();
     let mut categories: Vec<CategoryTotal> = CATEGORIES
         .iter()
         .map(|&category| CategoryTotal {
@@ -216,12 +232,14 @@ async fn month(
                 .filter(|expense| expense.category == category)
                 .map(|expense| expense.amount)
                 .sum(),
+            previous: previous.get(category).copied().unwrap_or(0),
         })
-        .filter(|category| category.total > 0)
+        .filter(|category| category.total > 0 || category.previous > 0)
         .collect();
     categories.sort_by_key(|category| -category.total);
     Ok(Json(Month {
         total: expenses.iter().map(|expense| expense.amount).sum(),
+        previous: previous.values().sum(),
         limit,
         categories,
         expenses,
@@ -399,6 +417,9 @@ mod tests {
             ("2026-12-31", "Ăn uống", 45_000, " bún bò, \"đặc biệt\" "),
             ("2026-12-01", "Ăn uống", 20_000, ""),
             ("2026-11-30", "Khác", 1, "tháng trước"),
+            ("2026-11-01", "Ăn uống", 50_000, "tháng trước"),
+            ("2026-11-02", "Ăn uống", 20_000, "tháng trước"),
+            ("2026-10-31", "Khác", 1, "hai tháng trước"),
             ("2027-12-01", "Khác", 1, "năm sau"),
         ] {
             let status = add(&db, date, category, amount, note).await;
@@ -407,15 +428,25 @@ mod tests {
         db.close().await;
 
         let month = read(&file.open().await, "2026-12").await;
-        assert_eq!(month.total, 95_000);
+        assert_eq!((month.total, month.previous), (95_000, 70_001));
         let categories: Vec<_> = month
             .categories
             .iter()
-            .map(|c| (c.category.as_str(), c.total))
+            .map(|c| (c.category.as_str(), c.total, c.previous))
             .collect();
-        assert_eq!(categories, [("Ăn uống", 65_000), ("Đi lại", 30_000)]);
+        // "Khác" chỉ có ở tháng trước vẫn hiện, để thấy khoản đã giảm về 0.
+        assert_eq!(
+            categories,
+            [
+                ("Ăn uống", 65_000, 70_000),
+                ("Đi lại", 30_000, 0),
+                ("Khác", 0, 1)
+            ]
+        );
         let notes: Vec<_> = month.expenses.iter().map(|e| e.note.as_str()).collect();
         assert_eq!(notes, ["bún bò, \"đặc biệt\"", "", "xe ôm"]);
+        // Tháng trước của tháng 1 là tháng 12 năm trước.
+        assert_eq!(read(&file.open().await, "2027-01").await.previous, 95_000);
     }
 
     #[tokio::test]
