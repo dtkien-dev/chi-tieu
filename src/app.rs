@@ -29,6 +29,7 @@ const CATEGORIES: [&str; 7] = [
 const MAX_AMOUNT: i64 = 100_000_000_000;
 const MAX_NOTE_LENGTH: usize = 200;
 
+type ExpenseRow = (i64, String, String, i64, String);
 type Failure = (StatusCode, &'static str);
 
 #[derive(Deserialize)]
@@ -47,6 +48,18 @@ struct Expense {
     category: String,
     amount: i64,
     note: String,
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    text: String,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Found {
+    total: i64,
+    /// Ngày gần nhất trước.
+    expenses: Vec<Expense>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -147,6 +160,7 @@ pub async fn open(path: impl AsRef<FilePath>) -> Result<SqlitePool, sqlx::Error>
 pub fn router(db: SqlitePool) -> Router {
     Router::new()
         .route("/", get(Html(PAGE)))
+        .route("/search", get(search))
         .route("/expenses", get(month).post(create))
         .route("/expenses/{id}", put(update).delete(remove))
         .route("/limit", put(set_limit))
@@ -294,23 +308,67 @@ async fn month(
 
 /// Ngày gần nhất trước.
 async fn load(db: &SqlitePool, month: &str) -> Result<Vec<Expense>, sqlx::Error> {
-    let rows: Vec<(i64, String, String, i64, String)> = sqlx::query_as(
+    let rows: Vec<ExpenseRow> = sqlx::query_as(
         "SELECT id, date, category, amount, note FROM expenses
          WHERE substr(date, 1, 7) = ? ORDER BY date DESC, id DESC",
     )
     .bind(month)
     .fetch_all(db)
     .await?;
-    Ok(rows
+    Ok(rows.into_iter().map(expense).collect())
+}
+
+fn expense((id, date, category, amount, note): ExpenseRow) -> Expense {
+    Expense {
+        id,
+        date,
+        category,
+        amount,
+        note,
+    }
+}
+
+/// Tìm trong ghi chú của mọi tháng.
+async fn search(
+    State(db): State<SqlitePool>,
+    Query(SearchQuery { text }): Query<SearchQuery>,
+) -> Result<Json<Found>, Failure> {
+    let text = plain(text.trim());
+    // shortcut: đọc hết các khoản vì SQLite không biết chữ Việt, đổi khi có hàng trăm nghìn khoản.
+    let rows: Vec<ExpenseRow> = sqlx::query_as(
+        "SELECT id, date, category, amount, note FROM expenses ORDER BY date DESC, id DESC",
+    )
+    .fetch_all(&db)
+    .await
+    .map_err(server_error)?;
+    let expenses: Vec<Expense> = rows
         .into_iter()
-        .map(|(id, date, category, amount, note)| Expense {
-            id,
-            date,
-            category,
-            amount,
-            note,
+        .map(expense)
+        .filter(|expense| plain(&expense.note).contains(&text))
+        .collect();
+    Ok(Json(Found {
+        total: expenses.iter().map(|expense| expense.amount).sum(),
+        expenses,
+    }))
+}
+
+/// Chữ thường, không dấu: "Tiền nhà" thành "tien nha".
+fn plain(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        // Dấu gõ rời, đứng sau chữ cái.
+        .filter(|letter| !('\u{300}'..='\u{36f}').contains(letter))
+        .map(|letter| match letter {
+            'à'..='ã' | 'ă' | 'ạ'..='ặ' => 'a',
+            'è'..='ê' | 'ẹ'..='ệ' => 'e',
+            'ì' | 'í' | 'ĩ' | 'ỉ' | 'ị' => 'i',
+            'ò'..='õ' | 'ơ' | 'ọ'..='ợ' => 'o',
+            'ù' | 'ú' | 'ũ' | 'ư' | 'ụ'..='ự' => 'u',
+            'ý' | 'ỳ'..='ỹ' => 'y',
+            'đ' => 'd',
+            _ => letter,
         })
-        .collect())
+        .collect()
 }
 
 async fn export(
@@ -709,6 +767,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn searching_notes_covers_every_month_and_ignores_case_and_accents() {
+        let file = TempDb::new("search");
+        let db = file.open().await;
+        for (date, amount, note) in [
+            ("2026-11-05", 1, "Tiền nhà"),
+            ("2026-12-05", 2, "TIỀN NHÀ tháng 12"),
+            ("2026-12-06", 4, "Đi chợ"),
+            ("2026-12-07", 8, "giảm 50% đồ_ăn"),
+            ("2026-12-08", 16, ""),
+        ] {
+            add(&db, date, "Nhà cửa", amount, note).await;
+        }
+        // Chữ ngoài ASCII và ký tự đặc biệt viết theo dạng mã hóa trong địa chỉ.
+        for (text, total) in [
+            ("tien%20nha", 3),
+            ("ti%E1%BB%81n", 3),             // tiền
+            ("tie%CC%82%CC%80n", 3),         // tiền, dấu gõ rời
+            ("%20%C4%90I%20CH%E1%BB%A2", 4), // " ĐI CHỢ"
+            ("%C4%91i", 4),                  // đi
+            ("%25", 8),
+            ("_", 8),
+            ("5%25", 0),
+            ("nh_", 0),
+        ] {
+            let request = Request::get(format!("/search?text={text}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = send(&db, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+            let found: Found = Json::from_bytes(&body).unwrap().0;
+            assert_eq!(found.total, total, "{text}");
+        }
+    }
+
+    #[test]
+    fn every_vietnamese_letter_loses_its_accents() {
+        for (letters, base) in [
+            ("àáảãạăằắẳẵặâầấẩẫậ", "a"),
+            ("èéẻẽẹêềếểễệ", "e"),
+            ("ìíỉĩị", "i"),
+            ("òóỏõọôồốổỗộơờớởỡợ", "o"),
+            ("ùúủũụưừứửữự", "u"),
+            ("ỳýỷỹỵ", "y"),
+            ("đ", "d"),
+        ] {
+            let expected = base.repeat(letters.chars().count());
+            assert_eq!(plain(letters), expected);
+            assert_eq!(plain(&letters.to_uppercase()), expected);
+        }
     }
 
     #[tokio::test]

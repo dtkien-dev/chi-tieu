@@ -28,7 +28,7 @@
   #repeats { margin-bottom: 1rem; }
   .actions { display: flex; gap: .5rem; }
   progress { width: 100%; }
-  #limit { grid-template-columns: 1fr; }
+  #limit, #search { grid-template-columns: 1fr; }
   #usage { margin-bottom: 1rem; }
   #daily { margin: 1.5rem 0; }
   #days { display: flex; height: 8rem; margin-top: .5rem; border-bottom: var(--line); }
@@ -91,6 +91,16 @@
 <p id="empty" hidden>Tháng này chưa có khoản chi nào.</p>
 <ul id="expenses"></ul>
 <p><a id="export">Tải file Excel của tháng này</a></p>
+
+<h3>Tìm theo ghi chú</h3>
+<form id="search">
+  <label>Tìm trong mọi tháng, để trống để bỏ kết quả
+    <input name="text" type="search" maxlength="200" autocomplete="off" placeholder="tiền nhà">
+  </label>
+  <div class="buttons"><button>Tìm</button></div>
+</form>
+<p id="found" role="status"></p>
+<ul id="results"></ul>
 
 <h3>Mức chi tối đa mỗi tháng</h3>
 <form id="limit">
@@ -278,6 +288,7 @@
     $("#expenses").replaceChildren(...data.expenses.map(expenseItem));
     showDays(data.expenses);
     $("#empty").hidden = data.expenses.length > 0;
+    await find(); // Khoản vừa ghi, sửa hoặc xóa có thể nằm trong kết quả tìm.
   }
 
   // Mỗi ngày một cột. Rê chuột hoặc chạm vào cột để xem số tiền, mặc định là ngày chi nhiều nhất.
@@ -352,6 +363,29 @@
       await show();
     }
     output.scrollIntoView({ block: "center" });
+  });
+
+  let searched = ""; // chữ đang tìm
+
+  async function find() {
+    const wanted = searched;
+    let data = null;
+    if (wanted) {
+      const response = await request("/search?text=" + encodeURIComponent(wanted));
+      if (!response) return false;
+      data = await response.json();
+      if (wanted !== searched) return true; // Đã tìm chữ khác trong lúc chờ.
+    }
+    $("#found").textContent = data ? `"${wanted}": ${data.expenses.length} khoản, tổng ${money(data.total)}` : "";
+    $("#results").replaceChildren(...(data?.expenses ?? []).map(({ date, category, amount, note }) =>
+      item(note, `${date.split("-").reverse().join("/")} · ${category}`, amount)));
+    return true;
+  }
+
+  $("#search").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    searched = event.target.elements.text.value.trim();
+    if (!await find()) output.scrollIntoView({ block: "center" });
   });
 
   function move(step) {
